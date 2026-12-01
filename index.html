@@ -60,9 +60,13 @@
         <label class="field">
           <div class="slider-header">
             <span>Contrast Threshold</span>
-            <span id="thresholdVal">85</span>
+            <span id="thresholdVal">75</span>
           </div>
-          <input id="thresholdSlider" type="range" min="20" max="190" value="85" />
+          <input id="thresholdSlider" type="range" min="20" max="190" value="75" />
+        </label>
+        <label class="toggle-row">
+          <input id="bgRemoveToggle" type="checkbox" checked />
+          <span>Auto-remove background (AI subject cutout)</span>
         </label>
       </div>
 
@@ -86,6 +90,6 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

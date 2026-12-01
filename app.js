@@ -17,13 +17,14 @@ const captionInput = document.getElementById('captionInput');
 const themeSelect = document.getElementById('themeSelect');
 const thresholdSlider = document.getElementById('thresholdSlider');
 const thresholdVal = document.getElementById('thresholdVal');
+const bgRemoveToggle = document.getElementById('bgRemoveToggle');
 
 const launchBtn = document.getElementById('launchBtn');
 const demoBtn = document.getElementById('demoBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
-const DRONE_COUNT = 5500;
+const DRONE_COUNT = 6500;
 const THEMES = {
   warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
   cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
@@ -41,12 +42,46 @@ let fireworks = [];
 let drones = [];
 
 let loadedImage = null;
+let cachedMask = null;
+let cachedMaskKey = '';
+let segmenterPromise = null;
 let sphereTargets = [];
 let portraitTargets = [];
 let currentStage = 'idle'; // 'idle' | 'scatter' | 'sphere' | 'burst' | 'portrait'
 let sphereAngle = 0;
 let stageTimers = [];
 let lastFireworkTime = 0;
+
+async function getSegmenter() {
+  if (segmenterPromise) return segmenterPromise;
+  segmenterPromise = (async () => {
+    try {
+      const vision = await import(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs'
+      );
+      const fileset = await vision.FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+      return await vision.ImageSegmenter.createFromOptions(fileset, {
+        baseOptions: {
+          modelAssetPath:
+            'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite',
+          delegate: 'GPU',
+        },
+        runningMode: 'IMAGE',
+        outputCategoryMask: false,
+        outputConfidenceMasks: true,
+      });
+    } catch (err) {
+      console.warn('Background segmenter unavailable, using fallback:', err);
+      return null;
+    }
+  })();
+  return segmenterPromise;
+}
+
+// Preload segmenter in background
+getSegmenter();
 
 function resize() {
   dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -61,10 +96,12 @@ function resize() {
   sphereTargets = createSphereTargets(DRONE_COUNT);
 
   if (loadedImage && currentStage !== 'idle') {
-    portraitTargets = buildPortraitAndCaptionTargets(loadedImage);
-    if (currentStage === 'portrait') {
-      assignTargets(portraitTargets);
-    }
+    buildPortraitAndCaptionTargets(loadedImage).then((pts) => {
+      portraitTargets = pts;
+      if (currentStage === 'portrait') {
+        assignTargets(portraitTargets);
+      }
+    });
   }
 }
 
@@ -168,14 +205,48 @@ const BAYER_4X4 = [
   [15, 7, 13, 5],
 ];
 
-function buildPortraitAndCaptionTargets(img) {
+async function computePersonMask(offCanvas) {
+  if (!bgRemoveToggle || !bgRemoveToggle.checked) return null;
+  const key = `${offCanvas.width}x${offCanvas.height}:${loadedImage?.src?.slice(0, 64) || ''}`;
+  if (cachedMask && cachedMaskKey === key) return cachedMask;
+
+  const segmenter = await getSegmenter();
+  if (!segmenter) return null;
+
+  try {
+    const result = segmenter.segment(offCanvas);
+    const masks = result.confidenceMasks;
+    if (!masks || !masks.length) return null;
+
+    const raw = masks[0].getAsFloat32Array();
+    const mask = new Float32Array(raw.length);
+    let fgCount = 0;
+    for (let i = 0; i < raw.length; i++) {
+      mask[i] = raw[i];
+      if (raw[i] > 0.45) fgCount++;
+    }
+    result.close();
+
+    // If almost nothing was detected (e.g. non-portrait logo), skip mask
+    if (fgCount < raw.length * 0.04) return null;
+
+    cachedMask = mask;
+    cachedMaskKey = key;
+    return mask;
+  } catch (err) {
+    console.warn('Segmentation failed, using fallback:', err);
+    return null;
+  }
+}
+
+async function buildPortraitAndCaptionTargets(img) {
   const threshold = Number(thresholdSlider.value);
   const caption = captionInput.value.trim().toUpperCase();
 
   // Sample image on a structured grid for crisp, condensed drone placement
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 135;
+  const sampleSize = 150;
   const aspect = img.width / img.height || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
@@ -186,53 +257,86 @@ function buildPortraitAndCaptionTargets(img) {
   octx.fillRect(0, 0, sw, sh);
   octx.drawImage(img, 0, 0, sw, sh);
 
+  const mask = await computePersonMask(off);
+
   const imgData = octx.getImageData(0, 0, sw, sh).data;
   const lumGrid = new Float32Array(sw * sh);
+  let minLum = 255;
+  let maxLum = 0;
+
   for (let i = 0; i < sw * sh; i++) {
     const idx = i * 4;
     const a = imgData[idx + 3] / 255;
-    lumGrid[i] = (0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]) * a;
+    const lum = (0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]) * a;
+    lumGrid[i] = lum;
+    if (!mask || mask[i] > 0.45) {
+      if (lum < minLum) minLum = lum;
+      if (lum > maxLum) maxLum = lum;
+    }
   }
 
-  // Sobel edge detection to keep facial features (eyes, hair, contours) sharp
+  // Auto-stretch contrast inside the subject so facial tones have full dynamic range
+  const lumRange = Math.max(30, maxLum - minLum);
+  const normLumGrid = new Float32Array(sw * sh);
+  for (let i = 0; i < sw * sh; i++) {
+    normLumGrid[i] = Math.max(0, Math.min(255, ((lumGrid[i] - minLum) / lumRange) * 255));
+  }
+
+  // Sobel edge detection on normalized luminance for sharp eyes, sunglasses, mustache, hair
   const edgeGrid = new Float32Array(sw * sh);
   for (let y = 1; y < sh - 1; y++) {
     for (let x = 1; x < sw - 1; x++) {
       const i = y * sw + x;
       const gx =
-        -lumGrid[i - sw - 1] + lumGrid[i - sw + 1] +
-        -2 * lumGrid[i - 1] + 2 * lumGrid[i + 1] +
-        -lumGrid[i + sw - 1] + lumGrid[i + sw + 1];
+        -normLumGrid[i - sw - 1] + normLumGrid[i - sw + 1] +
+        -2 * normLumGrid[i - 1] + 2 * normLumGrid[i + 1] +
+        -normLumGrid[i + sw - 1] + normLumGrid[i + sw + 1];
       const gy =
-        -lumGrid[i - sw - 1] - 2 * lumGrid[i - sw] - lumGrid[i - sw + 1] +
-        lumGrid[i + sw - 1] + 2 * lumGrid[i + sw] + lumGrid[i + sw + 1];
-      edgeGrid[i] = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.45);
+        -normLumGrid[i - sw - 1] - 2 * normLumGrid[i - sw] - normLumGrid[i - sw + 1] +
+        normLumGrid[i + sw - 1] + 2 * normLumGrid[i + sw] + normLumGrid[i + sw + 1];
+      edgeGrid[i] = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.5);
     }
   }
 
-  const targetSpan = Math.min(width * 0.66, height * 0.54);
+  const targetSpan = Math.min(width * 0.68, height * 0.56);
   const scaleX = targetSpan / Math.max(sw, sh);
   const offsetY = caption ? -height * 0.09 : -height * 0.04;
 
   // Sample caption text below portrait first so we know its exact budget
   const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 40) : [];
-  const maxPortrait = Math.max(400, DRONE_COUNT - textPoints.length);
+  const maxPortrait = Math.max(500, DRONE_COUNT - textPoints.length);
 
-  // Ordered Bayer dithering + edge boost for clean, condensed halftone grid
+  // Ordered Bayer dithering + edge boost + silhouette rim
   const candidates = [];
   for (let py = 0; py < sh; py++) {
     for (let px = 0; px < sw; px++) {
       const idx = py * sw + px;
-      const lum = lumGrid[idx];
-      const edge = edgeGrid[idx];
+      const fg = mask ? mask[idx] : 1;
+      if (fg < 0.45) continue;
 
-      const combined = Math.min(255, lum * 0.85 + edge * 0.85);
-      if (combined < threshold) continue;
+      // Detect silhouette boundary so dark hair/shoulders still have a crisp outline
+      let isRim = false;
+      if (mask && px > 0 && px < sw - 1 && py > 0 && py < sh - 1) {
+        if (
+          mask[idx - 1] < 0.45 ||
+          mask[idx + 1] < 0.45 ||
+          mask[idx - sw] < 0.45 ||
+          mask[idx + sw] < 0.45
+        ) {
+          isRim = true;
+        }
+      }
+
+      const lum = normLumGrid[idx];
+      const edge = edgeGrid[idx];
+      const combined = Math.min(255, lum * 0.78 + edge * 0.95);
+
+      if (!isRim && combined < threshold) continue;
 
       const norm = (combined - threshold) / (255 - threshold + 1);
       const bayer = (BAYER_4X4[py % 4][px % 4] + 0.5) / 16;
 
-      if (norm > bayer * 0.92 || edge > 68) {
+      if (isRim || norm > bayer * 0.9 || edge > 62) {
         candidates.push({
           x: (px - sw / 2) * scaleX,
           y: (py - sh / 2) * scaleX + offsetY,
@@ -246,8 +350,9 @@ function buildPortraitAndCaptionTargets(img) {
   if (candidates.length < 150) {
     for (let py = 0; py < sh; py += 2) {
       for (let px = 0; px < sw; px += 2) {
-        const lum = lumGrid[py * sw + px];
-        if (lum > 18) {
+        const idx = py * sw + px;
+        if (mask && mask[idx] < 0.45) continue;
+        if (normLumGrid[idx] > 18) {
           candidates.push({
             x: (px - sw / 2) * scaleX,
             y: (py - sh / 2) * scaleX + offsetY,
@@ -333,7 +438,7 @@ function clearStageTimers() {
   stageTimers = [];
 }
 
-function startShow() {
+async function startShow() {
   if (!loadedImage) return;
   clearStageTimers();
   recolorDrones();
@@ -341,13 +446,13 @@ function startShow() {
   setupOverlay.classList.add('hidden');
   showHud.classList.remove('hidden');
 
-  portraitTargets = buildPortraitAndCaptionTargets(loadedImage);
-  sphereTargets = createSphereTargets(DRONE_COUNT);
-
-  // Stage 1: Scattered sky
+  // Stage 1: Scattered sky while subject segmentation runs
   currentStage = 'scatter';
   stagePill.textContent = 'Stage 1/3 · Launching Swarm';
   assignTargets(createScatterTargets(DRONE_COUNT, 1.0), false);
+  sphereTargets = createSphereTargets(DRONE_COUNT);
+
+  portraitTargets = await buildPortraitAndCaptionTargets(loadedImage);
 
   // Stage 2: Rotating 3D Sphere
   stageTimers.push(
@@ -564,6 +669,8 @@ function handleFile(file) {
     const img = new Image();
     img.onload = () => {
       loadedImage = img;
+      cachedMask = null;
+      cachedMaskKey = '';
       previewImg.src = e.target.result;
       fileNameEl.textContent = file.name;
       dropPlaceholder.classList.add('hidden');
