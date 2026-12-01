@@ -1,0 +1,638 @@
+const canvas = document.getElementById('skyCanvas');
+const ctx = canvas.getContext('2d');
+
+const setupOverlay = document.getElementById('setupOverlay');
+const showHud = document.getElementById('showHud');
+const stagePill = document.getElementById('stagePill');
+
+const dropZone = document.getElementById('dropZone');
+const fileInput = document.getElementById('fileInput');
+const dropPlaceholder = document.getElementById('dropPlaceholder');
+const previewBox = document.getElementById('previewBox');
+const previewImg = document.getElementById('previewImg');
+const fileNameEl = document.getElementById('fileName');
+const changeImgBtn = document.getElementById('changeImgBtn');
+
+const captionInput = document.getElementById('captionInput');
+const themeSelect = document.getElementById('themeSelect');
+const thresholdSlider = document.getElementById('thresholdSlider');
+const thresholdVal = document.getElementById('thresholdVal');
+
+const launchBtn = document.getElementById('launchBtn');
+const demoBtn = document.getElementById('demoBtn');
+const replayBtn = document.getElementById('replayBtn');
+const newPhotoBtn = document.getElementById('newPhotoBtn');
+
+const DRONE_COUNT = 2000;
+const THEMES = {
+  warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
+  cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
+  rose: ['#fff0f3', '#ffb3c6', '#fb7185', '#f59e0b'],
+  aurora: ['#ecfdf5', '#6ee7b7', '#38bdf8', '#a78bfa'],
+};
+
+let width = 0;
+let height = 0;
+let dpr = 1;
+
+let stars = [];
+let buildings = [];
+let fireworks = [];
+let drones = [];
+
+let loadedImage = null;
+let sphereTargets = [];
+let portraitTargets = [];
+let currentStage = 'idle'; // 'idle' | 'scatter' | 'sphere' | 'burst' | 'portrait'
+let sphereAngle = 0;
+let stageTimers = [];
+let lastFireworkTime = 0;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  width = window.innerWidth;
+  height = window.innerHeight;
+  canvas.width = Math.floor(width * dpr);
+  canvas.height = Math.floor(height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  generateStars();
+  generateSkyline();
+  sphereTargets = createSphereTargets(DRONE_COUNT);
+
+  if (loadedImage && currentStage !== 'idle') {
+    portraitTargets = buildPortraitAndCaptionTargets(loadedImage);
+    if (currentStage === 'portrait') {
+      assignTargets(portraitTargets);
+    }
+  }
+}
+
+function generateStars() {
+  const count = Math.floor((width * height) / 9000);
+  stars = Array.from({ length: count }, () => ({
+    x: Math.random() * width,
+    y: Math.random() * (height * 0.82),
+    r: Math.random() * 1.3 + 0.3,
+    phase: Math.random() * Math.PI * 2,
+    speed: 0.5 + Math.random() * 1.5,
+  }));
+}
+
+function generateSkyline() {
+  buildings = [];
+  let x = 0;
+  const maxH = Math.min(130, height * 0.18);
+  while (x < width) {
+    const bw = 24 + Math.random() * 44;
+    const bh = 28 + Math.random() * maxH;
+    const windows = [];
+    const cols = Math.floor((bw - 8) / 8);
+    const rows = Math.floor((bh - 10) / 10);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (Math.random() < 0.28) {
+          windows.push({
+            rx: 5 + c * 8,
+            ry: 6 + r * 10,
+            warm: Math.random() < 0.75,
+          });
+        }
+      }
+    }
+    buildings.push({ x, w: bw + 1, h: bh, windows });
+    x += bw - 2;
+  }
+}
+
+function initDrones() {
+  const palette = THEMES[themeSelect.value] || THEMES.warm;
+  drones = Array.from({ length: DRONE_COUNT }, (_, i) => {
+    const x = (Math.random() - 0.5) * width * 1.1;
+    const y = (Math.random() - 0.5) * height * 0.85;
+    const z = (Math.random() - 0.5) * 500;
+    return {
+      x,
+      y,
+      z,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      tx: x,
+      ty: y,
+      tz: z,
+      phase: Math.random() * Math.PI * 2,
+      size: 1.2 + Math.random() * 0.9,
+      color: palette[i % palette.length],
+      active: true,
+    };
+  });
+}
+
+function recolorDrones() {
+  const palette = THEMES[themeSelect.value] || THEMES.warm;
+  drones.forEach((d, i) => {
+    d.color = palette[i % palette.length];
+  });
+}
+
+function createSphereTargets(count) {
+  const radius = Math.min(width, height) * 0.24;
+  const pts = [];
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < count; i++) {
+    const y = 1 - (i / (count - 1)) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const theta = goldenAngle * i;
+    pts.push({
+      x: Math.cos(theta) * r * radius,
+      y: y * radius - height * 0.04,
+      z: Math.sin(theta) * r * radius,
+    });
+  }
+  return pts;
+}
+
+function createScatterTargets(count, spread = 1) {
+  return Array.from({ length: count }, () => ({
+    x: (Math.random() - 0.5) * width * 0.95 * spread,
+    y: (Math.random() - 0.5) * height * 0.72 * spread - height * 0.05,
+    z: (Math.random() - 0.5) * 420 * spread,
+  }));
+}
+
+function buildPortraitAndCaptionTargets(img) {
+  const threshold = Number(thresholdSlider.value);
+  const caption = captionInput.value.trim().toUpperCase();
+
+  // Sample image on offscreen canvas
+  const off = document.createElement('canvas');
+  const octx = off.getContext('2d');
+  const sampleSize = 150;
+  const aspect = img.width / img.height || 1;
+  const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
+  const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
+  off.width = sw;
+  off.height = sh;
+
+  octx.fillStyle = '#000';
+  octx.fillRect(0, 0, sw, sh);
+  octx.drawImage(img, 0, 0, sw, sh);
+
+  const imgData = octx.getImageData(0, 0, sw, sh).data;
+  const candidates = [];
+
+  const targetSpan = Math.min(width * 0.72, height * 0.56);
+  const scaleX = targetSpan / Math.max(sw, sh);
+  const offsetY = caption ? -height * 0.1 : -height * 0.05;
+
+  for (let py = 0; py < sh; py += 2) {
+    for (let px = 0; px < sw; px += 2) {
+      const idx = (py * sw + px) * 4;
+      const r = imgData[idx];
+      const g = imgData[idx + 1];
+      const b = imgData[idx + 2];
+      const a = imgData[idx + 3];
+      if (a < 40) continue;
+
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (lum > threshold) {
+        // Halftone probability keeps highlights dense and shadows airy
+        const prob = Math.min(1, (lum - threshold) / (255 - threshold + 1) + 0.25);
+        if (Math.random() < prob) {
+          candidates.push({
+            x: (px - sw / 2) * scaleX,
+            y: (py - sh / 2) * scaleX + offsetY,
+            z: (Math.random() - 0.5) * 18,
+          });
+        }
+      }
+    }
+  }
+
+  // Fallback if image is very dark
+  if (candidates.length < 80) {
+    for (let py = 0; py < sh; py += 3) {
+      for (let px = 0; px < sw; px += 3) {
+        const idx = (py * sw + px) * 4;
+        const lum = 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
+        if (lum > 25) {
+          candidates.push({
+            x: (px - sw / 2) * scaleX,
+            y: (py - sh / 2) * scaleX + offsetY,
+            z: 0,
+          });
+        }
+      }
+    }
+  }
+
+  // Sample caption text below portrait
+  const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 46) : [];
+
+  // Combine and fit to DRONE_COUNT
+  const maxPortrait = DRONE_COUNT - textPoints.length;
+  const sampledPortrait = downsample(candidates, Math.max(200, maxPortrait));
+  return [...sampledPortrait, ...textPoints];
+}
+
+function sampleTextTargets(text, centerY) {
+  const tCanvas = document.createElement('canvas');
+  const tCtx = tCanvas.getContext('2d');
+  tCanvas.width = 480;
+  tCanvas.height = 90;
+
+  tCtx.fillStyle = '#000';
+  tCtx.fillRect(0, 0, tCanvas.width, tCanvas.height);
+  tCtx.fillStyle = '#fff';
+  tCtx.font = '700 44px "Space Grotesk", Inter, sans-serif';
+  tCtx.textAlign = 'center';
+  tCtx.textBaseline = 'middle';
+  tCtx.fillText(text, tCanvas.width / 2, tCanvas.height / 2);
+
+  const data = tCtx.getImageData(0, 0, tCanvas.width, tCanvas.height).data;
+  const pts = [];
+  const textScale = Math.min(1, width / 560);
+
+  for (let y = 0; y < tCanvas.height; y += 3) {
+    for (let x = 0; x < tCanvas.width; x += 3) {
+      const idx = (y * tCanvas.width + x) * 4;
+      if (data[idx] > 128) {
+        pts.push({
+          x: (x - tCanvas.width / 2) * textScale,
+          y: (y - tCanvas.height / 2) * textScale + centerY,
+          z: 0,
+        });
+      }
+    }
+  }
+  return downsample(pts, 420);
+}
+
+function downsample(arr, maxCount) {
+  if (arr.length <= maxCount) return arr;
+  const copy = arr.slice();
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, maxCount);
+}
+
+function assignTargets(targets, hideExcess = true) {
+  for (let i = 0; i < drones.length; i++) {
+    const d = drones[i];
+    if (i < targets.length) {
+      d.tx = targets[i].x;
+      d.ty = targets[i].y;
+      d.tz = targets[i].z;
+      d.active = true;
+    } else if (hideExcess) {
+      // Send extra drones gently to outer sky as ambient stars
+      d.tx = (Math.random() - 0.5) * width * 1.1;
+      d.ty = -height * 0.45 + Math.random() * height * 0.25;
+      d.tz = 260 + Math.random() * 200;
+      d.active = false;
+    }
+  }
+}
+
+function clearStageTimers() {
+  stageTimers.forEach((id) => clearTimeout(id));
+  stageTimers = [];
+}
+
+function startShow() {
+  if (!loadedImage) return;
+  clearStageTimers();
+  recolorDrones();
+
+  setupOverlay.classList.add('hidden');
+  showHud.classList.remove('hidden');
+
+  portraitTargets = buildPortraitAndCaptionTargets(loadedImage);
+  sphereTargets = createSphereTargets(DRONE_COUNT);
+
+  // Stage 1: Scattered sky
+  currentStage = 'scatter';
+  stagePill.textContent = 'Stage 1/3 · Launching Swarm';
+  assignTargets(createScatterTargets(DRONE_COUNT, 1.0), false);
+
+  // Stage 2: Rotating 3D Sphere
+  stageTimers.push(
+    setTimeout(() => {
+      currentStage = 'sphere';
+      sphereAngle = 0;
+      stagePill.textContent = 'Stage 2/3 · Forming 3D Sphere';
+      assignTargets(sphereTargets, false);
+      spawnFirework();
+    }, 1800)
+  );
+
+  // Stage 3a: Brief outward burst
+  stageTimers.push(
+    setTimeout(() => {
+      currentStage = 'burst';
+      stagePill.textContent = 'Stage 3/3 · Developing Portrait';
+      assignTargets(createScatterTargets(DRONE_COUNT, 0.75), false);
+    }, 5600)
+  );
+
+  // Stage 3b: Portrait + Caption formation
+  stageTimers.push(
+    setTimeout(() => {
+      currentStage = 'portrait';
+      stagePill.textContent = captionInput.value.trim()
+        ? `Formation · ${captionInput.value.trim().toUpperCase()}`
+        : 'Formation · Portrait';
+      assignTargets(portraitTargets, true);
+      spawnFirework();
+      setTimeout(spawnFirework, 450);
+    }, 6600)
+  );
+}
+
+function spawnFirework() {
+  const x = width * (0.12 + Math.random() * 0.76);
+  const targetY = height * (0.14 + Math.random() * 0.35);
+  const hue = Math.floor(Math.random() * 360);
+  fireworks.push({
+    phase: 'rocket',
+    x,
+    y: height - 40,
+    vy: -(7.5 + Math.random() * 3.5),
+    targetY,
+    hue,
+    sparks: [],
+  });
+}
+
+function updateAndDrawFireworks() {
+  for (let i = fireworks.length - 1; i >= 0; i--) {
+    const fw = fireworks[i];
+    if (fw.phase === 'rocket') {
+      fw.y += fw.vy;
+      fw.vy *= 0.985;
+      ctx.fillStyle = `hsla(${fw.hue}, 100%, 75%, 0.9)`;
+      ctx.beginPath();
+      ctx.arc(fw.x, fw.y, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (fw.y <= fw.targetY || fw.vy > -1.5) {
+        fw.phase = 'burst';
+        const count = 46;
+        for (let s = 0; s < count; s++) {
+          const angle = (Math.PI * 2 * s) / count + Math.random() * 0.12;
+          const speed = 1.4 + Math.random() * 3.4;
+          fw.sparks.push({
+            x: fw.x,
+            y: fw.y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            alpha: 1,
+            decay: 0.012 + Math.random() * 0.012,
+          });
+        }
+      }
+    } else {
+      let alive = 0;
+      for (const sp of fw.sparks) {
+        if (sp.alpha <= 0) continue;
+        sp.x += sp.vx;
+        sp.y += sp.vy;
+        sp.vy += 0.045;
+        sp.vx *= 0.985;
+        sp.alpha -= sp.decay;
+        if (sp.alpha > 0) {
+          alive++;
+          ctx.fillStyle = `hsla(${fw.hue}, 95%, 70%, ${sp.alpha})`;
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 1.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      if (alive === 0) {
+        fireworks.splice(i, 1);
+      }
+    }
+  }
+}
+
+function drawSkyAndCity(time) {
+  const grad = ctx.createLinearGradient(0, 0, 0, height);
+  grad.addColorStop(0, '#03040a');
+  grad.addColorStop(0.7, '#090d1b');
+  grad.addColorStop(1, '#11162a');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+
+  // Stars
+  for (const s of stars) {
+    const twinkle = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(time * s.speed + s.phase));
+    ctx.fillStyle = `rgba(255, 248, 235, ${twinkle})`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  updateAndDrawFireworks();
+
+  // City Skyline
+  for (const b of buildings) {
+    const by = height - b.h;
+    ctx.fillStyle = '#060811';
+    ctx.fillRect(b.x, by, b.w, b.h);
+    for (const w of b.windows) {
+      ctx.fillStyle = w.warm ? 'rgba(255, 214, 150, 0.38)' : 'rgba(165, 210, 255, 0.25)';
+      ctx.fillRect(b.x + w.rx, by + w.ry, 3, 4);
+    }
+  }
+}
+
+function animate(now) {
+  const time = now * 0.001;
+  drawSkyAndCity(time);
+
+  if (now - lastFireworkTime > (currentStage === 'idle' ? 3200 : 2400)) {
+    lastFireworkTime = now;
+    if (Math.random() < 0.75) spawnFirework();
+  }
+
+  if (currentStage === 'sphere') {
+    sphereAngle += 0.009;
+  }
+
+  const fov = 560;
+  const cx = width / 2;
+  const cy = height / 2;
+  const stiffness = currentStage === 'portrait' ? 0.055 : 0.042;
+  const damping = 0.82;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+
+  const cosA = Math.cos(sphereAngle);
+  const sinA = Math.sin(sphereAngle);
+
+  for (let i = 0; i < drones.length; i++) {
+    const d = drones[i];
+    let tx = d.tx;
+    let ty = d.ty;
+    let tz = d.tz;
+
+    if (currentStage === 'sphere') {
+      const rx = tx * cosA - tz * sinA;
+      const rz = tx * sinA + tz * cosA;
+      tx = rx;
+      tz = rz;
+    }
+
+    // Subtle hover motion
+    const hoverX = Math.sin(time * 1.4 + d.phase) * 1.5;
+    const hoverY = Math.cos(time * 1.1 + d.phase) * 1.5;
+
+    d.vx = (d.vx + (tx + hoverX - d.x) * stiffness) * damping;
+    d.vy = (d.vy + (ty + hoverY - d.y) * stiffness) * damping;
+    d.vz = (d.vz + (tz - d.z) * stiffness) * damping;
+
+    d.x += d.vx;
+    d.y += d.vy;
+    d.z += d.vz;
+
+    const depth = fov + d.z;
+    if (depth <= 10) continue;
+
+    const scale = fov / depth;
+    const sx = cx + d.x * scale;
+    const sy = cy + d.y * scale;
+    const r = Math.max(0.7, d.size * scale * (d.active ? 1.05 : 0.6));
+
+    ctx.globalAlpha = d.active ? Math.min(1, 0.55 + scale * 0.45) : 0.22;
+    ctx.fillStyle = d.color;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r * 2.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = d.active ? 0.95 : 0.35;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(sx, sy, r * 0.72, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+  requestAnimationFrame(animate);
+}
+
+// --- Image Upload & Demo Handling ---
+function handleFile(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    const img = new Image();
+    img.onload = () => {
+      loadedImage = img;
+      previewImg.src = e.target.result;
+      fileNameEl.textContent = file.name;
+      dropPlaceholder.classList.add('hidden');
+      previewBox.classList.remove('hidden');
+      launchBtn.disabled = false;
+    };
+    img.src = e.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function createSamplePortrait() {
+  const c = document.createElement('canvas');
+  c.width = 240;
+  c.height = 240;
+  const g = c.getContext('2d');
+
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, 240, 240);
+
+  // Stylized high-contrast portrait silhouette
+  const grad = g.createRadialGradient(120, 102, 12, 120, 112, 85);
+  grad.addColorStop(0, '#ffffff');
+  grad.addColorStop(0.65, '#dcdcdc');
+  grad.addColorStop(1, '#222222');
+
+  g.fillStyle = grad;
+  g.beginPath();
+  g.arc(120, 102, 54, 0, Math.PI * 2);
+  g.fill();
+
+  // Shoulders
+  g.beginPath();
+  g.ellipse(120, 206, 78, 52, 0, Math.PI, Math.PI * 2);
+  g.fill();
+
+  // Subtle hair / crown highlights
+  g.strokeStyle = '#ffffff';
+  g.lineWidth = 6;
+  g.beginPath();
+  g.arc(120, 96, 60, Math.PI * 1.1, Math.PI * 1.9);
+  g.stroke();
+
+  const img = new Image();
+  img.onload = () => {
+    loadedImage = img;
+    if (!captionInput.value.trim()) captionInput.value = 'AARZOO';
+    previewImg.src = c.toDataURL();
+    fileNameEl.textContent = 'sample-portrait.png';
+    dropPlaceholder.classList.add('hidden');
+    previewBox.classList.remove('hidden');
+    launchBtn.disabled = false;
+    startShow();
+  };
+  img.src = c.toDataURL();
+}
+
+dropZone.addEventListener('click', () => fileInput.click());
+changeImgBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  fileInput.click();
+});
+dropZone.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    fileInput.click();
+  }
+});
+
+fileInput.addEventListener('change', (e) => handleFile(e.target.files[0]));
+
+dropZone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  dropZone.classList.add('dragover');
+});
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+dropZone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropZone.classList.remove('dragover');
+  handleFile(e.dataTransfer.files[0]);
+});
+
+thresholdSlider.addEventListener('input', () => {
+  thresholdVal.textContent = thresholdSlider.value;
+});
+
+launchBtn.addEventListener('click', startShow);
+demoBtn.addEventListener('click', createSamplePortrait);
+replayBtn.addEventListener('click', startShow);
+newPhotoBtn.addEventListener('click', () => {
+  clearStageTimers();
+  currentStage = 'idle';
+  showHud.classList.add('hidden');
+  setupOverlay.classList.remove('hidden');
+  assignTargets(createScatterTargets(DRONE_COUNT, 1.0), false);
+});
+
+window.addEventListener('resize', resize);
+
+// Boot
+resize();
+initDrones();
+assignTargets(createScatterTargets(DRONE_COUNT, 1.0), false);
+requestAnimationFrame(animate);

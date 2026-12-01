@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Drone Show — Turn Any Photo Into a 3D Drone Light Show</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <canvas id="skyCanvas"></canvas>
+
+  <!-- Upload / Setup Overlay -->
+  <main id="setupOverlay" class="overlay">
+    <div class="card">
+      <div class="badge">3D Drone Light Show</div>
+      <h1>Drop a photo.<br />Watch the sky light up.</h1>
+      <p class="subtitle">
+        Upload any portrait or image. Thousands of virtual drones will assemble into a rotating 3D sphere and morph into your picture.
+      </p>
+
+      <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Upload an image by clicking or dragging and dropping">
+        <input id="fileInput" type="file" accept="image/*" hidden />
+        <div id="dropPlaceholder" class="drop-placeholder">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+          <span><strong>Click to upload</strong> or drag &amp; drop</span>
+          <small>PNG, JPG, WEBP — high-contrast portraits work best</small>
+        </div>
+        <div id="previewBox" class="preview-box hidden">
+          <img id="previewImg" alt="Uploaded preview" />
+          <span id="fileName" class="file-name"></span>
+          <button id="changeImgBtn" type="button" class="link-btn">Change photo</button>
+        </div>
+      </div>
+
+      <div class="controls-grid">
+        <label class="field">
+          <span>Caption / Name (optional)</span>
+          <input id="captionInput" type="text" maxlength="18" placeholder="e.g. AARZOO" />
+        </label>
+
+        <label class="field">
+          <span>Drone Theme</span>
+          <select id="themeSelect">
+            <option value="warm" selected>Warm Gold (Classic)</option>
+            <option value="cyber">Cyber Cyan</option>
+            <option value="rose">Rose &amp; Amber</option>
+            <option value="aurora">Aurora</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="slider-row">
+        <label class="field">
+          <div class="slider-header">
+            <span>Contrast Threshold</span>
+            <span id="thresholdVal">85</span>
+          </div>
+          <input id="thresholdSlider" type="range" min="20" max="190" value="85" />
+        </label>
+      </div>
+
+      <div class="actions">
+        <button id="launchBtn" type="button" class="primary-btn" disabled>
+          Launch Drone Show
+        </button>
+        <button id="demoBtn" type="button" class="secondary-btn">
+          Try Sample Portrait
+        </button>
+      </div>
+    </div>
+  </main>
+
+  <!-- Minimal Show HUD -->
+  <div id="showHud" class="hud hidden">
+    <div id="stagePill" class="stage-pill">Initializing Swarm…</div>
+    <div class="hud-buttons">
+      <button id="replayBtn" type="button" class="hud-btn" title="Replay sequence">Replay</button>
+      <button id="newPhotoBtn" type="button" class="hud-btn" title="Upload another photo">New Photo</button>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
