@@ -61,7 +61,7 @@ async function getRustCv() {
   if (rustCvPromise) return rustCvPromise;
   rustCvPromise = (async () => {
     try {
-      const resp = await fetch('./drone_cv.wasm?v=3');
+      const resp = await fetch('./drone_cv.wasm?v=4');
       const bytes = await resp.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, {});
       return instance.exports;

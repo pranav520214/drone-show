@@ -105,8 +105,8 @@ pub extern "C" fn process_portrait(
     let g1 = gaussian_blur(&lum, w, h, 1);
     let g2 = gaussian_blur(&lum, w, h, 3);
 
-    // Clean cutoff controlled by UI slider (default 75 -> ~0.38)
-    let cutoff = (0.38 + (threshold - 75.0) / 300.0).clamp(0.18, 0.72);
+    // Clean cutoff controlled by UI slider (default 75 -> ~0.24 so shaded cheeks stay filled)
+    let cutoff = (0.24 + (threshold - 75.0) / 320.0).clamp(0.10, 0.65);
     let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(max_points.min(n));
 
     for py in 0..h {
@@ -119,19 +119,28 @@ pub extern "C" fn process_portrait(
             }
 
             let norm = ((g1[idx] - low) / range).clamp(0.0, 1.0);
-            // Dark-feature cutout (eyes, brows, nostrils, lips): g2 > g1
-            let dark_cut = ((g2[idx] - g1[idx]) * 3.2).clamp(0.0, 0.55);
-            // Light-ridge strands (hair highlights, glasses frame): g1 > g2
-            let light_ridge = (g1[idx] - g2[idx]) > 0.022;
+            // Delicate dark-feature cutout (eyes, brows, nostrils, smile)
+            let dark_cut = ((g2[idx] - g1[idx]) * 1.5).clamp(0.0, 0.28);
+
+            // Subtle Sobel contour inside foreground for hair strands, glasses rim, earrings
+            let mut is_contour = false;
+            if px > 0 && px + 1 < w && py > 0 && py + 1 < h {
+                let gx = -g1[idx - w - 1] + g1[idx - w + 1] - 2.0 * g1[idx - 1] + 2.0 * g1[idx + 1] - g1[idx + w - 1] + g1[idx + w + 1];
+                let gy = -g1[idx - w - 1] - 2.0 * g1[idx - w] - g1[idx - w + 1] + g1[idx + w - 1] + 2.0 * g1[idx + w] + g1[idx + w + 1];
+                let sobel = (gx * gx + gy * gy).sqrt();
+                if sobel > 0.22 && (g1[idx] - g2[idx]) > -0.015 {
+                    is_contour = true;
+                }
+            }
 
             let score = norm - dark_cut;
-            if score > cutoff || light_ridge {
+            if score > cutoff || is_contour {
                 let nx = (px as f32 + hex_shift) / w as f32 - 0.5;
                 let ny = py as f32 / h as f32 - 0.5;
                 let alpha = if score > cutoff {
-                    (0.7 + norm * 0.3).clamp(0.7, 1.0)
+                    (0.72 + norm * 0.28).clamp(0.72, 1.0)
                 } else {
-                    0.78
+                    0.8
                 };
                 pts.push((nx, ny, alpha));
             }
