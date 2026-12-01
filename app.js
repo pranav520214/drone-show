@@ -21,6 +21,7 @@ const bgRemoveToggle = document.getElementById('bgRemoveToggle');
 
 const launchBtn = document.getElementById('launchBtn');
 const demoBtn = document.getElementById('demoBtn');
+const recordBtn = document.getElementById('recordBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
@@ -52,6 +53,9 @@ let currentStage = 'idle'; // 'idle' | 'scatter' | 'sphere' | 'burst' | 'portrai
 let sphereAngle = 0;
 let stageTimers = [];
 let lastFireworkTime = 0;
+let mediaRecorder = null;
+let recordedChunks = [];
+let recordStopTimer = null;
 
 async function getRustCv() {
   if (rustCvPromise) return rustCvPromise;
@@ -783,10 +787,105 @@ thresholdSlider.addEventListener('input', () => {
   thresholdVal.textContent = thresholdSlider.value;
 });
 
+function getSupportedMimeType() {
+  const candidates = [
+    'video/mp4;codecs=avc1',
+    'video/mp4',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+  ];
+  for (const type of candidates) {
+    if (window.MediaRecorder && MediaRecorder.isTypeSupported(type)) {
+      return type;
+    }
+  }
+  return '';
+}
+
+function stopRecordingClip(save = true) {
+  if (recordStopTimer) {
+    clearTimeout(recordStopTimer);
+    recordStopTimer = null;
+  }
+  recordBtn.classList.remove('recording');
+  recordBtn.textContent = 'Download Clip';
+
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    if (!save) {
+      mediaRecorder.onstop = null;
+    }
+    mediaRecorder.stop();
+  }
+}
+
+async function toggleRecordingClip() {
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    stopRecordingClip(true);
+    return;
+  }
+
+  if (typeof canvas.captureStream !== 'function' || typeof MediaRecorder === 'undefined') {
+    alert('Video recording is not supported in this browser.');
+    return;
+  }
+
+  const mimeType = getSupportedMimeType();
+  const stream = canvas.captureStream(60);
+  recordedChunks = [];
+
+  try {
+    mediaRecorder = mimeType
+      ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 6_000_000 })
+      : new MediaRecorder(stream);
+  } catch (err) {
+    console.warn('MediaRecorder fallback:', err);
+    mediaRecorder = new MediaRecorder(stream);
+  }
+
+  const ext = (mediaRecorder.mimeType || mimeType).includes('mp4') ? 'mp4' : 'webm';
+  const baseName = (captionInput.value.trim() || 'drone-show')
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, '-');
+
+  mediaRecorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) {
+      recordedChunks.push(e.data);
+    }
+  };
+
+  mediaRecorder.onstop = () => {
+    stream.getTracks().forEach((t) => t.stop());
+    if (!recordedChunks.length) return;
+    const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'video/webm' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${baseName}-drone-show.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  recordBtn.classList.add('recording');
+  recordBtn.textContent = 'Stop & Save';
+
+  // Restart show from Stage 1 and record full sequence + 2.5s final portrait hold
+  await startShow();
+  mediaRecorder.start(250);
+
+  recordStopTimer = setTimeout(() => {
+    stopRecordingClip(true);
+  }, 10500);
+}
+
 launchBtn.addEventListener('click', startShow);
 demoBtn.addEventListener('click', createSamplePortrait);
+recordBtn.addEventListener('click', toggleRecordingClip);
 replayBtn.addEventListener('click', startShow);
 newPhotoBtn.addEventListener('click', () => {
+  stopRecordingClip(false);
   clearStageTimers();
   currentStage = 'idle';
   showHud.classList.add('hidden');

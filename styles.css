@@ -342,6 +342,29 @@ input[type='range'] {
   border-color: rgba(244, 184, 134, 0.4);
 }
 
+.hud-btn.recording {
+  border-color: rgba(248, 113, 113, 0.65);
+  background: rgba(239, 68, 68, 0.2);
+  color: #fecaca;
+}
+
+.hud-btn.recording::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f87171;
+  margin-right: 7px;
+  vertical-align: middle;
+  animation: pulseRec 1s infinite;
+}
+
+@keyframes pulseRec {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
 .hidden {
   display: none !important;
 }
