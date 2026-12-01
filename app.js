@@ -24,7 +24,7 @@ const demoBtn = document.getElementById('demoBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
-const DRONE_COUNT = 9500;
+const DRONE_COUNT = 2800;
 const THEMES = {
   warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
   cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
@@ -159,7 +159,7 @@ function initDrones() {
       ty: y,
       tz: z,
       phase: Math.random() * Math.PI * 2,
-      size: 0.64 + Math.random() * 0.26,
+      size: 1.1 + Math.random() * 0.35,
       alpha: 1,
       color: palette[i % palette.length],
       active: true,
@@ -244,10 +244,10 @@ async function buildPortraitAndCaptionTargets(img) {
   const threshold = Number(thresholdSlider.value);
   const caption = captionInput.value.trim().toUpperCase();
 
-  // Sample image on a high-res grid for smooth Floyd-Steinberg halftone
+  // Coarse 78-cell grid so every drone is a distinct, well-spaced light (like a real drone show)
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 185;
+  const sampleSize = 78;
   const aspect = img.width / img.height || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
@@ -261,63 +261,68 @@ async function buildPortraitAndCaptionTargets(img) {
   const mask = await computePersonMask(off);
 
   const imgData = octx.getImageData(0, 0, sw, sh).data;
-  const lumGrid = new Float32Array(sw * sh);
-  const fgSamples = [];
+  const rawLum = new Float32Array(sw * sh);
 
   for (let i = 0; i < sw * sh; i++) {
     const idx = i * 4;
     const a = imgData[idx + 3] / 255;
-    const lum = (0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]) * a;
-    lumGrid[i] = lum;
-    if (!mask || mask[i] > 0.45) {
-      fgSamples.push(lum);
+    rawLum[i] = (0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]) * a;
+  }
+
+  // Gentle 3x3 Gaussian smooth removes skin/fabric noise so facial features read cleanly
+  const lumGrid = new Float32Array(sw * sh);
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      let sum = 0;
+      let wSum = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 0 || nx >= sw || ny < 0 || ny >= sh) continue;
+          const w = (dx === 0 && dy === 0) ? 4 : (dx === 0 || dy === 0) ? 2 : 1;
+          sum += rawLum[ny * sw + nx] * w;
+          wSum += w;
+        }
+      }
+      lumGrid[y * sw + x] = sum / wSum;
     }
   }
 
-  // Percentile stretch (5%..92%) so a bright shirt/scarf doesn't crush face skin tones
+  const fgSamples = [];
+  for (let i = 0; i < sw * sh; i++) {
+    if (!mask || mask[i] > 0.45) {
+      fgSamples.push(lumGrid[i]);
+    }
+  }
+
+  // Percentile contrast stretch (8%..92%) so face tones are bright & clear
   fgSamples.sort((a, b) => a - b);
-  const lowLum = fgSamples.length ? fgSamples[Math.floor(fgSamples.length * 0.05)] : 0;
+  const lowLum = fgSamples.length ? fgSamples[Math.floor(fgSamples.length * 0.08)] : 0;
   const highLum = fgSamples.length ? fgSamples[Math.floor(fgSamples.length * 0.92)] : 255;
   const lumRange = Math.max(35, highLum - lowLum);
 
   const normLumGrid = new Float32Array(sw * sh);
   for (let i = 0; i < sw * sh; i++) {
     const stretched = Math.max(0, Math.min(1, (lumGrid[i] - lowLum) / lumRange));
-    // Gamma lift (< 1) brings out midtones in faces
-    normLumGrid[i] = Math.pow(stretched, 0.72) * 255;
-  }
-
-  // Sobel edge detection on normalized luminance for sharp eyes, sunglasses, mustache, hair
-  const edgeGrid = new Float32Array(sw * sh);
-  for (let y = 1; y < sh - 1; y++) {
-    for (let x = 1; x < sw - 1; x++) {
-      const i = y * sw + x;
-      const gx =
-        -normLumGrid[i - sw - 1] + normLumGrid[i - sw + 1] +
-        -2 * normLumGrid[i - 1] + 2 * normLumGrid[i + 1] +
-        -normLumGrid[i + sw - 1] + normLumGrid[i + sw + 1];
-      const gy =
-        -normLumGrid[i - sw - 1] - 2 * normLumGrid[i - sw] - normLumGrid[i - sw + 1] +
-        normLumGrid[i + sw - 1] + 2 * normLumGrid[i + sw] + normLumGrid[i + sw + 1];
-      edgeGrid[i] = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.48);
-    }
+    normLumGrid[i] = Math.pow(stretched, 0.78) * 255;
   }
 
   const targetSpan = Math.min(width * 0.68, height * 0.56);
   const scaleX = targetSpan / Math.max(sw, sh);
   const offsetY = caption ? -height * 0.09 : -height * 0.04;
 
-  const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 40) : [];
-  const maxPortrait = Math.max(500, DRONE_COUNT - textPoints.length);
+  const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 42) : [];
+  const maxPortrait = Math.max(400, DRONE_COUNT - textPoints.length);
 
-  // Floyd-Steinberg error-diffusion dithering (organic, photographic halftone without grid artifacts)
+  // Clean Floyd-Steinberg halftone on the coarse grid (zero jitter, crisp spacing)
   const work = new Float32Array(sw * sh);
   for (let i = 0; i < sw * sh; i++) {
     const fg = mask ? mask[i] : 1;
-    work[i] = fg < 0.45 ? 0 : Math.min(255, normLumGrid[i] * 0.82 + edgeGrid[i] * 0.65);
+    work[i] = fg < 0.45 ? 0 : normLumGrid[i];
   }
 
-  const ditherCutoff = 102 + (threshold - 75) * 0.65;
+  const ditherCutoff = 112 + (threshold - 75) * 0.7;
   const candidates = [];
 
   for (let py = 0; py < sh; py++) {
@@ -326,23 +331,10 @@ async function buildPortraitAndCaptionTargets(img) {
       const fg = mask ? mask[idx] : 1;
       if (fg < 0.45) continue;
 
-      let isRim = false;
-      if (mask && px > 0 && px < sw - 1 && py > 0 && py < sh - 1) {
-        if (
-          mask[idx - 1] < 0.45 ||
-          mask[idx + 1] < 0.45 ||
-          mask[idx - sw] < 0.45 ||
-          mask[idx + sw] < 0.45
-        ) {
-          isRim = true;
-        }
-      }
-
       const oldVal = work[idx];
-      const isEdge = edgeGrid[idx] > 76;
-      const on = isRim || isEdge || oldVal > ditherCutoff;
+      const on = oldVal > ditherCutoff;
       const newVal = on ? 255 : 0;
-      const err = (oldVal - newVal) * 0.85;
+      const err = (oldVal - newVal) * 0.88;
 
       if (px + 1 < sw) work[idx + 1] += err * (7 / 16);
       if (py + 1 < sh) {
@@ -352,38 +344,34 @@ async function buildPortraitAndCaptionTargets(img) {
       }
 
       if (on) {
-        const jx = (Math.random() - 0.5) * 0.25;
-        const jy = (Math.random() - 0.5) * 0.25;
-        const brightness = Math.max(0.6, Math.min(1, 0.55 + (normLumGrid[idx] / 255) * 0.45 + (isEdge ? 0.15 : 0)));
         candidates.push({
-          x: (px - sw / 2 + jx) * scaleX,
-          y: (py - sh / 2 + jy) * scaleX + offsetY,
+          x: (px - sw / 2) * scaleX,
+          y: (py - sh / 2) * scaleX + offsetY,
           z: 0,
-          alpha: isRim ? 0.85 : brightness,
+          alpha: Math.max(0.7, Math.min(1, 0.65 + (normLumGrid[idx] / 255) * 0.35)),
         });
       }
     }
   }
 
   // Fallback if image is very dark
-  if (candidates.length < 150) {
-    for (let py = 0; py < sh; py += 2) {
-      for (let px = 0; px < sw; px += 2) {
+  if (candidates.length < 100) {
+    for (let py = 0; py < sh; py++) {
+      for (let px = 0; px < sw; px++) {
         const idx = py * sw + px;
         if (mask && mask[idx] < 0.45) continue;
-        if (normLumGrid[idx] > 18) {
+        if (normLumGrid[idx] > 20) {
           candidates.push({
             x: (px - sw / 2) * scaleX,
             y: (py - sh / 2) * scaleX + offsetY,
             z: 0,
-            alpha: 0.8,
+            alpha: 0.85,
           });
         }
       }
     }
   }
 
-  // Stride-sample uniformly if over budget
   let finalPortrait = candidates;
   if (candidates.length > maxPortrait) {
     const stride = candidates.length / maxPortrait;
