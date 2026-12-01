@@ -24,7 +24,6 @@ pub extern "C" fn get_output_ptr() -> *const f32 {
 }
 
 fn gaussian_blur(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
-    // Separable 1D box/tent approximation (2 passes) for fast O(N) Gaussian-like blur
     let mut tmp = vec![0.0f32; w * h];
     let mut dst = vec![0.0f32; w * h];
     let r = radius as isize;
@@ -60,11 +59,10 @@ fn gaussian_blur(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     dst
 }
 
-/// Runs the full CV pipeline in Rust/WASM:
-/// 1) Local contrast normalization (CLAHE-style via integral images) + global percentile stretch
-/// 2) Difference of Gaussians (DoG) + Sobel contour extraction
-/// 3) Jarvis-Judice-Ninke (JJN) 12-neighbor error-diffusion stippling
-/// Returns the number of generated (x, y, alpha) points written to OUTPUT_BUF.
+/// Drone-portrait CV pipeline in Rust/WASM:
+/// 1) Percentile contrast stretch + S-curve (keeps skin bright and eyes/brows/mouth dark)
+/// 2) Dark-line DoG subtraction (sharpens glasses, eyelashes, nostrils, lips as dark gaps)
+/// 3) Jarvis-Judice-Ninke (JJN) 12-neighbor error-diffusion halftone
 #[no_mangle]
 pub extern "C" fn process_portrait(
     rgba_ptr: *const u8,
@@ -95,107 +93,53 @@ pub extern "C" fn process_portrait(
         let a = rgba[idx + 3] as f32 / 255.0;
         let y = (0.299 * rgba[idx] as f32 + 0.587 * rgba[idx + 1] as f32 + 0.114 * rgba[idx + 2] as f32) * a / 255.0;
         lum[i] = y;
-        if mask.map_or(true, |m| m[i] > 0.45) {
+        if mask.map_or(true, |m| m[i] > 0.5) {
             fg_vals.push(y);
         }
     }
 
-    // Global percentile stretch (5%..95%)
+    // Percentile stretch (5%..95%) inside foreground
     fg_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let low = if fg_vals.is_empty() { 0.0 } else { fg_vals[fg_vals.len() * 5 / 100] };
     let high = if fg_vals.is_empty() { 1.0 } else { fg_vals[fg_vals.len() * 95 / 100] };
-    let range = (high - low).max(0.12);
+    let range = (high - low).max(0.15);
 
-    // 2. Local Contrast Normalization using 2D Integral Image (13x13 window)
-    let iw = w + 1;
-    let mut integ = vec![0.0f32; (w + 1) * (h + 1)];
-    let mut integ_sq = vec![0.0f32; (w + 1) * (h + 1)];
-    for y in 0..h {
-        let mut row_s = 0.0f32;
-        let mut row_sq = 0.0f32;
-        for x in 0..w {
-            let v = lum[y * w + x];
-            row_s += v;
-            row_sq += v * v;
-            integ[(y + 1) * iw + (x + 1)] = integ[y * iw + (x + 1)] + row_s;
-            integ_sq[(y + 1) * iw + (x + 1)] = integ_sq[y * iw + (x + 1)] + row_sq;
-        }
-    }
-
-    let win = 7isize; // 15x15 window
-    let mut enhanced = vec![0.0f32; n];
-    for y in 0..h {
-        let y0 = (y as isize - win).max(0) as usize;
-        let y1 = (y as isize + win + 1).min(h as isize) as usize;
-        for x in 0..w {
-            let x0 = (x as isize - win).max(0) as usize;
-            let x1 = (x as isize + win + 1).min(w as isize) as usize;
-            let area = ((y1 - y0) * (x1 - x0)) as f32;
-
-            let sum = integ[y1 * iw + x1] - integ[y0 * iw + x1] - integ[y1 * iw + x0] + integ[y0 * iw + x0];
-            let sum_sq = integ_sq[y1 * iw + x1] - integ_sq[y0 * iw + x1] - integ_sq[y1 * iw + x0] + integ_sq[y0 * iw + x0];
-            let mean = sum / area;
-            let var = (sum_sq / area - mean * mean).max(0.0);
-            let std = var.sqrt().max(0.07);
-
-            let v = lum[y * w + x];
-            let local_norm = ((v - mean) / std * 0.25 + 0.5).clamp(0.0, 1.0);
-            let global_norm = ((v - low) / range).clamp(0.0, 1.0).powf(0.78);
-            enhanced[y * w + x] = (global_norm * 0.45 + local_norm * 0.55).clamp(0.0, 1.0);
-        }
-    }
-
-    // 3. Difference of Gaussians (DoG) + Sobel contours
+    // Smooth slightly (radius 1) + S-curve contrast so bright skin glows and dark eyes/mouth stay empty
     let g1 = gaussian_blur(&lum, w, h, 1);
-    let g2 = gaussian_blur(&lum, w, h, 3);
-    let mut edges = vec![0.0f32; n];
+    let g2 = gaussian_blur(&lum, w, h, 2);
 
-    for y in 1..(h - 1) {
-        for x in 1..(w - 1) {
-            let i = y * w + x;
-            // Dark-on-light lines (hair, eyes, smile, fingers)
-            let dog = ((g2[i] - g1[i]) * 4.8).clamp(0.0, 1.0);
-            let gx = -g1[i - w - 1] + g1[i - w + 1] - 2.0 * g1[i - 1] + 2.0 * g1[i + 1] - g1[i + w - 1] + g1[i + w + 1];
-            let gy = -g1[i - w - 1] - 2.0 * g1[i - w] - g1[i - w + 1] + g1[i + w - 1] + 2.0 * g1[i + w] + g1[i + w + 1];
-            let sobel = ((gx * gx + gy * gy).sqrt() * 0.75).clamp(0.0, 1.0);
-            edges[i] = (dog * 0.65 + sobel * 0.55).clamp(0.0, 1.0);
-        }
-    }
-
-    // 4. Fused importance map + Jarvis-Judice-Ninke (JJN) 12-neighbor error diffusion
-    let mut work = vec![0.0f32; n];
+    let mut tone = vec![0.0f32; n];
     for i in 0..n {
-        if mask.map_or(false, |m| m[i] < 0.45) {
-            work[i] = 0.0;
-        } else {
-            work[i] = (enhanced[i] * 0.62 + edges[i] * 0.52).clamp(0.0, 1.0);
+        if mask.map_or(false, |m| m[i] < 0.5) {
+            tone[i] = 0.0;
+            continue;
         }
+        let norm = ((g1[i] - low) / range).clamp(0.0, 1.0);
+        // S-curve contrast: boosts brights & midtones while pushing dark features cleanly toward 0
+        let s_curve = norm * norm * (3.0 - 2.0 * norm);
+
+        // Dark-feature DoG: where g2 > g1 (eyes, glasses rim, nostrils, lips), SUBTRACT to keep dark gaps crisp
+        let dark_detail = ((g2[i] - g1[i]) * 2.6).clamp(0.0, 0.45);
+        tone[i] = (s_curve * 0.92 + norm * 0.12 - dark_detail).clamp(0.0, 1.0);
     }
 
-    let cutoff = (0.36 + (threshold - 75.0) / 360.0).clamp(0.15, 0.78);
+    // 2. Jarvis-Judice-Ninke (JJN) 12-neighbor error-diffusion halftone
+    let mut work = tone.clone();
+    let cutoff = (0.46 + (threshold - 75.0) / 320.0).clamp(0.2, 0.8);
     let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(max_points.min(n));
 
     for py in 0..h {
         for px in 0..w {
             let idx = py * w + px;
-            if mask.map_or(false, |m| m[idx] < 0.45) {
+            if mask.map_or(false, |m| m[idx] < 0.5) {
                 continue;
             }
 
-            let is_rim = if let Some(m) = mask {
-                px > 0 && px + 1 < w && py > 0 && py + 1 < h
-                    && (m[idx - 1] < 0.45 || m[idx + 1] < 0.45 || m[idx - w] < 0.45 || m[idx + w] < 0.45)
-            } else {
-                false
-            };
-
             let old_val = work[idx];
-            let strong_edge = edges[idx] > 0.38;
-            let on = is_rim || strong_edge || old_val > cutoff;
+            let on = old_val > cutoff;
             let new_val = if on { 1.0 } else { 0.0 };
             let err = (old_val - new_val) * 0.85;
 
-            // Jarvis-Judice-Ninke kernel (/ 48)
             if px + 1 < w { work[idx + 1] += err * (7.0 / 48.0); }
             if px + 2 < w { work[idx + 2] += err * (5.0 / 48.0); }
             if py + 1 < h {
@@ -218,17 +162,12 @@ pub extern "C" fn process_portrait(
             if on {
                 let nx = px as f32 / w as f32 - 0.5;
                 let ny = py as f32 / h as f32 - 0.5;
-                let alpha = if is_rim {
-                    0.85
-                } else {
-                    (0.62 + enhanced[idx] * 0.28 + edges[idx] * 0.2).clamp(0.6, 1.0)
-                };
+                let alpha = (0.65 + tone[idx] * 0.35).clamp(0.65, 1.0);
                 pts.push((nx, ny, alpha));
             }
         }
     }
 
-    // Uniform stride downsample if over max_points
     let limit = max_points.min(MAX_OUTPUT_FLOATS / 3);
     let out_count = pts.len().min(limit);
     unsafe {

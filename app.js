@@ -25,7 +25,7 @@ const recordBtn = document.getElementById('recordBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
-const DRONE_COUNT = 4200;
+const DRONE_COUNT = 3200;
 const THEMES = {
   warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
   cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
@@ -182,7 +182,7 @@ function initDrones() {
       ty: y,
       tz: z,
       phase: Math.random() * Math.PI * 2,
-      size: 0.85 + Math.random() * 0.28,
+      size: 0.95 + Math.random() * 0.25,
       alpha: 1,
       color: palette[i % palette.length],
       active: true,
@@ -313,10 +313,10 @@ async function buildPortraitAndCaptionTargets(img) {
     }
   }
 
-  // Second pass: sample framed subject on a 118-cell grid and run Rust/WASM CV pipeline
+  // Second pass: sample framed subject on a 92-cell grid and run Rust/WASM CV pipeline
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 118;
+  const sampleSize = 92;
   const aspect = sWidth / sHeight || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
