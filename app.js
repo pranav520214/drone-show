@@ -24,7 +24,7 @@ const demoBtn = document.getElementById('demoBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
-const DRONE_COUNT = 2800;
+const DRONE_COUNT = 3400;
 const THEMES = {
   warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
   cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
@@ -159,7 +159,7 @@ function initDrones() {
       ty: y,
       tz: z,
       phase: Math.random() * Math.PI * 2,
-      size: 1.1 + Math.random() * 0.35,
+      size: 0.95 + Math.random() * 0.3,
       alpha: 1,
       color: palette[i % palette.length],
       active: true,
@@ -244,11 +244,68 @@ async function buildPortraitAndCaptionTargets(img) {
   const threshold = Number(thresholdSlider.value);
   const caption = captionInput.value.trim().toUpperCase();
 
-  // Coarse 78-cell grid so every drone is a distinct, well-spaced light (like a real drone show)
+  // First pass: detect person mask to auto-frame head & shoulders (gives face 2.5x more detail)
+  const preCanvas = document.createElement('canvas');
+  const preCtx = preCanvas.getContext('2d');
+  const preSize = 100;
+  const imgAspect = img.width / img.height || 1;
+  const pw = imgAspect >= 1 ? preSize : Math.round(preSize * imgAspect);
+  const ph = imgAspect >= 1 ? Math.round(preSize / imgAspect) : preSize;
+  preCanvas.width = pw;
+  preCanvas.height = ph;
+  preCtx.drawImage(img, 0, 0, pw, ph);
+
+  const preMask = await computePersonMask(preCanvas);
+
+  let sx = 0;
+  let sy = 0;
+  let sWidth = img.width;
+  let sHeight = img.height;
+
+  if (preMask) {
+    let minX = pw, maxX = 0, minY = ph, maxY = 0;
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        if (preMask[y * pw + x] > 0.45) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+
+    const fgH = maxY - minY;
+    // Measure head width near top 22% of foreground to center tightly on the head & shoulders
+    const headRowY = Math.min(ph - 1, Math.round(minY + fgH * 0.22));
+    let hMinX = pw, hMaxX = 0;
+    for (let x = 0; x < pw; x++) {
+      if (preMask[headRowY * pw + x] > 0.45) {
+        if (x < hMinX) hMinX = x;
+        if (x > hMaxX) hMaxX = x;
+      }
+    }
+
+    if (hMaxX > hMinX && fgH > ph * 0.35) {
+      const headW = (hMaxX - hMinX) / pw;
+      const headCenterX = ((hMinX + hMaxX) / 2) / pw;
+      const cropW = Math.min(1, Math.max(0.45, headW * 2.35));
+      const cropH = Math.min(1 - minY / ph, cropW * 1.12);
+      const topNorm = Math.max(0, minY / ph - 0.04);
+      const leftNorm = Math.max(0, Math.min(1 - cropW, headCenterX - cropW / 2));
+
+      sx = Math.round(leftNorm * img.width);
+      sy = Math.round(topNorm * img.height);
+      sWidth = Math.round(cropW * img.width);
+      sHeight = Math.round(cropH * img.height);
+    }
+  }
+
+  // Second pass: sample the framed portrait on a clean 100-cell grid
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 78;
-  const aspect = img.width / img.height || 1;
+  const sampleSize = 100;
+  const aspect = sWidth / sHeight || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
   off.width = sw;
@@ -256,7 +313,7 @@ async function buildPortraitAndCaptionTargets(img) {
 
   octx.fillStyle = '#000';
   octx.fillRect(0, 0, sw, sh);
-  octx.drawImage(img, 0, 0, sw, sh);
+  octx.drawImage(img, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
 
   const mask = await computePersonMask(off);
 
@@ -305,7 +362,7 @@ async function buildPortraitAndCaptionTargets(img) {
   const normLumGrid = new Float32Array(sw * sh);
   for (let i = 0; i < sw * sh; i++) {
     const stretched = Math.max(0, Math.min(1, (lumGrid[i] - lowLum) / lumRange));
-    normLumGrid[i] = Math.pow(stretched, 0.78) * 255;
+    normLumGrid[i] = Math.pow(stretched, 0.76) * 255;
   }
 
   const targetSpan = Math.min(width * 0.68, height * 0.56);
@@ -315,14 +372,14 @@ async function buildPortraitAndCaptionTargets(img) {
   const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 42) : [];
   const maxPortrait = Math.max(400, DRONE_COUNT - textPoints.length);
 
-  // Clean Floyd-Steinberg halftone on the coarse grid (zero jitter, crisp spacing)
+  // Clean Floyd-Steinberg halftone on the 100-cell grid
   const work = new Float32Array(sw * sh);
   for (let i = 0; i < sw * sh; i++) {
     const fg = mask ? mask[i] : 1;
     work[i] = fg < 0.45 ? 0 : normLumGrid[i];
   }
 
-  const ditherCutoff = 112 + (threshold - 75) * 0.7;
+  const ditherCutoff = 110 + (threshold - 75) * 0.7;
   const candidates = [];
 
   for (let py = 0; py < sh; py++) {
