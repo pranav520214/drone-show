@@ -24,7 +24,7 @@ const demoBtn = document.getElementById('demoBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
-const DRONE_COUNT = 7000;
+const DRONE_COUNT = 9500;
 const THEMES = {
   warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
   cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
@@ -247,7 +247,7 @@ async function buildPortraitAndCaptionTargets(img) {
   // Sample image on a high-res grid for smooth Floyd-Steinberg halftone
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 165;
+  const sampleSize = 185;
   const aspect = img.width / img.height || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
@@ -317,7 +317,7 @@ async function buildPortraitAndCaptionTargets(img) {
     work[i] = fg < 0.45 ? 0 : Math.min(255, normLumGrid[i] * 0.82 + edgeGrid[i] * 0.65);
   }
 
-  const ditherCutoff = 115 + (threshold - 75) * 0.65;
+  const ditherCutoff = 102 + (threshold - 75) * 0.65;
   const candidates = [];
 
   for (let py = 0; py < sh; py++) {
@@ -339,7 +339,7 @@ async function buildPortraitAndCaptionTargets(img) {
       }
 
       const oldVal = work[idx];
-      const isEdge = edgeGrid[idx] > 78;
+      const isEdge = edgeGrid[idx] > 76;
       const on = isRim || isEdge || oldVal > ditherCutoff;
       const newVal = on ? 255 : 0;
       const err = (oldVal - newVal) * 0.85;
@@ -352,15 +352,14 @@ async function buildPortraitAndCaptionTargets(img) {
       }
 
       if (on) {
-        // Subtle sub-pixel jitter breaks rigid grid lines while keeping features sharp
-        const jx = (Math.random() - 0.5) * 0.35;
-        const jy = (Math.random() - 0.5) * 0.35;
-        const brightness = Math.max(0.42, Math.min(1, 0.4 + (normLumGrid[idx] / 255) * 0.55 + (isEdge ? 0.15 : 0)));
+        const jx = (Math.random() - 0.5) * 0.25;
+        const jy = (Math.random() - 0.5) * 0.25;
+        const brightness = Math.max(0.6, Math.min(1, 0.55 + (normLumGrid[idx] / 255) * 0.45 + (isEdge ? 0.15 : 0)));
         candidates.push({
           x: (px - sw / 2 + jx) * scaleX,
           y: (py - sh / 2 + jy) * scaleX + offsetY,
           z: 0,
-          alpha: isRim ? 0.72 : brightness,
+          alpha: isRim ? 0.85 : brightness,
         });
       }
     }
@@ -647,7 +646,7 @@ function animate(now) {
     }
 
     // Subtle hover motion (tighter during portrait formation for crisp detail)
-    const hoverAmp = currentStage === 'portrait' ? 0.35 : 1.4;
+    const hoverAmp = currentStage === 'portrait' ? 0.18 : 1.4;
     const hoverX = Math.sin(time * 1.4 + d.phase) * hoverAmp;
     const hoverY = Math.cos(time * 1.1 + d.phase) * hoverAmp;
 
@@ -668,16 +667,16 @@ function animate(now) {
     const r = Math.max(0.55, d.size * scale * (d.active ? 1.0 : 0.55));
 
     const b = d.alpha ?? 1;
-    ctx.globalAlpha = d.active ? Math.min(0.9, (0.4 + scale * 0.4) * b) : 0.18;
+    ctx.globalAlpha = d.active ? Math.min(1, (0.55 + scale * 0.42) * b) : 0.16;
     ctx.fillStyle = d.color;
     ctx.beginPath();
-    ctx.arc(sx, sy, r * 1.65, 0, Math.PI * 2);
+    ctx.arc(sx, sy, r * 1.75, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.globalAlpha = d.active ? 0.95 * b : 0.3;
+    ctx.globalAlpha = d.active ? Math.min(1, b * 1.05) : 0.28;
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(sx, sy, r * 0.68, 0, Math.PI * 2);
+    ctx.arc(sx, sy, r * 0.78, 0, Math.PI * 2);
     ctx.fill();
   }
 
