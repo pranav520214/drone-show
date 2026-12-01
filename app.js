@@ -23,7 +23,7 @@ const demoBtn = document.getElementById('demoBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
-const DRONE_COUNT = 2000;
+const DRONE_COUNT = 5500;
 const THEMES = {
   warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
   cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
@@ -122,7 +122,7 @@ function initDrones() {
       ty: y,
       tz: z,
       phase: Math.random() * Math.PI * 2,
-      size: 1.2 + Math.random() * 0.9,
+      size: 0.72 + Math.random() * 0.32,
       color: palette[i % palette.length],
       active: true,
     };
@@ -161,14 +161,21 @@ function createScatterTargets(count, spread = 1) {
   }));
 }
 
+const BAYER_4X4 = [
+  [0, 8, 2, 10],
+  [12, 4, 14, 6],
+  [3, 11, 1, 9],
+  [15, 7, 13, 5],
+];
+
 function buildPortraitAndCaptionTargets(img) {
   const threshold = Number(thresholdSlider.value);
   const caption = captionInput.value.trim().toUpperCase();
 
-  // Sample image on offscreen canvas
+  // Sample image on a structured grid for crisp, condensed drone placement
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 150;
+  const sampleSize = 135;
   const aspect = img.width / img.height || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
@@ -180,43 +187,67 @@ function buildPortraitAndCaptionTargets(img) {
   octx.drawImage(img, 0, 0, sw, sh);
 
   const imgData = octx.getImageData(0, 0, sw, sh).data;
-  const candidates = [];
+  const lumGrid = new Float32Array(sw * sh);
+  for (let i = 0; i < sw * sh; i++) {
+    const idx = i * 4;
+    const a = imgData[idx + 3] / 255;
+    lumGrid[i] = (0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]) * a;
+  }
 
-  const targetSpan = Math.min(width * 0.72, height * 0.56);
+  // Sobel edge detection to keep facial features (eyes, hair, contours) sharp
+  const edgeGrid = new Float32Array(sw * sh);
+  for (let y = 1; y < sh - 1; y++) {
+    for (let x = 1; x < sw - 1; x++) {
+      const i = y * sw + x;
+      const gx =
+        -lumGrid[i - sw - 1] + lumGrid[i - sw + 1] +
+        -2 * lumGrid[i - 1] + 2 * lumGrid[i + 1] +
+        -lumGrid[i + sw - 1] + lumGrid[i + sw + 1];
+      const gy =
+        -lumGrid[i - sw - 1] - 2 * lumGrid[i - sw] - lumGrid[i - sw + 1] +
+        lumGrid[i + sw - 1] + 2 * lumGrid[i + sw] + lumGrid[i + sw + 1];
+      edgeGrid[i] = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.45);
+    }
+  }
+
+  const targetSpan = Math.min(width * 0.66, height * 0.54);
   const scaleX = targetSpan / Math.max(sw, sh);
-  const offsetY = caption ? -height * 0.1 : -height * 0.05;
+  const offsetY = caption ? -height * 0.09 : -height * 0.04;
 
-  for (let py = 0; py < sh; py += 2) {
-    for (let px = 0; px < sw; px += 2) {
-      const idx = (py * sw + px) * 4;
-      const r = imgData[idx];
-      const g = imgData[idx + 1];
-      const b = imgData[idx + 2];
-      const a = imgData[idx + 3];
-      if (a < 40) continue;
+  // Sample caption text below portrait first so we know its exact budget
+  const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 40) : [];
+  const maxPortrait = Math.max(400, DRONE_COUNT - textPoints.length);
 
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      if (lum > threshold) {
-        // Halftone probability keeps highlights dense and shadows airy
-        const prob = Math.min(1, (lum - threshold) / (255 - threshold + 1) + 0.25);
-        if (Math.random() < prob) {
-          candidates.push({
-            x: (px - sw / 2) * scaleX,
-            y: (py - sh / 2) * scaleX + offsetY,
-            z: (Math.random() - 0.5) * 18,
-          });
-        }
+  // Ordered Bayer dithering + edge boost for clean, condensed halftone grid
+  const candidates = [];
+  for (let py = 0; py < sh; py++) {
+    for (let px = 0; px < sw; px++) {
+      const idx = py * sw + px;
+      const lum = lumGrid[idx];
+      const edge = edgeGrid[idx];
+
+      const combined = Math.min(255, lum * 0.85 + edge * 0.85);
+      if (combined < threshold) continue;
+
+      const norm = (combined - threshold) / (255 - threshold + 1);
+      const bayer = (BAYER_4X4[py % 4][px % 4] + 0.5) / 16;
+
+      if (norm > bayer * 0.92 || edge > 68) {
+        candidates.push({
+          x: (px - sw / 2) * scaleX,
+          y: (py - sh / 2) * scaleX + offsetY,
+          z: 0,
+        });
       }
     }
   }
 
   // Fallback if image is very dark
-  if (candidates.length < 80) {
-    for (let py = 0; py < sh; py += 3) {
-      for (let px = 0; px < sw; px += 3) {
-        const idx = (py * sw + px) * 4;
-        const lum = 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
-        if (lum > 25) {
+  if (candidates.length < 150) {
+    for (let py = 0; py < sh; py += 2) {
+      for (let px = 0; px < sw; px += 2) {
+        const lum = lumGrid[py * sw + px];
+        if (lum > 18) {
           candidates.push({
             x: (px - sw / 2) * scaleX,
             y: (py - sh / 2) * scaleX + offsetY,
@@ -227,37 +258,41 @@ function buildPortraitAndCaptionTargets(img) {
     }
   }
 
-  // Sample caption text below portrait
-  const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 46) : [];
+  // Stride-sample uniformly instead of randomizing to keep grid structure
+  let finalPortrait = candidates;
+  if (candidates.length > maxPortrait) {
+    const stride = candidates.length / maxPortrait;
+    finalPortrait = [];
+    for (let i = 0; i < maxPortrait; i++) {
+      finalPortrait.push(candidates[Math.floor(i * stride)]);
+    }
+  }
 
-  // Combine and fit to DRONE_COUNT
-  const maxPortrait = DRONE_COUNT - textPoints.length;
-  const sampledPortrait = downsample(candidates, Math.max(200, maxPortrait));
-  return [...sampledPortrait, ...textPoints];
+  return [...finalPortrait, ...textPoints];
 }
 
 function sampleTextTargets(text, centerY) {
   const tCanvas = document.createElement('canvas');
   const tCtx = tCanvas.getContext('2d');
-  tCanvas.width = 480;
-  tCanvas.height = 90;
+  tCanvas.width = 560;
+  tCanvas.height = 96;
 
   tCtx.fillStyle = '#000';
   tCtx.fillRect(0, 0, tCanvas.width, tCanvas.height);
   tCtx.fillStyle = '#fff';
-  tCtx.font = '700 44px "Space Grotesk", Inter, sans-serif';
+  tCtx.font = '600 42px "Space Grotesk", Inter, sans-serif';
   tCtx.textAlign = 'center';
   tCtx.textBaseline = 'middle';
   tCtx.fillText(text, tCanvas.width / 2, tCanvas.height / 2);
 
   const data = tCtx.getImageData(0, 0, tCanvas.width, tCanvas.height).data;
   const pts = [];
-  const textScale = Math.min(1, width / 560);
+  const textScale = Math.min(0.95, width / 600);
 
-  for (let y = 0; y < tCanvas.height; y += 3) {
-    for (let x = 0; x < tCanvas.width; x += 3) {
+  for (let y = 0; y < tCanvas.height; y += 2) {
+    for (let x = 0; x < tCanvas.width; x += 2) {
       const idx = (y * tCanvas.width + x) * 4;
-      if (data[idx] > 128) {
+      if (data[idx] > 145) {
         pts.push({
           x: (x - tCanvas.width / 2) * textScale,
           y: (y - tCanvas.height / 2) * textScale + centerY,
@@ -266,17 +301,13 @@ function sampleTextTargets(text, centerY) {
       }
     }
   }
-  return downsample(pts, 420);
-}
-
-function downsample(arr, maxCount) {
-  if (arr.length <= maxCount) return arr;
-  const copy = arr.slice();
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
+  if (pts.length > 750) {
+    const stride = pts.length / 750;
+    const sampled = [];
+    for (let i = 0; i < 750; i++) sampled.push(pts[Math.floor(i * stride)]);
+    return sampled;
   }
-  return copy.slice(0, maxCount);
+  return pts;
 }
 
 function assignTargets(targets, hideExcess = true) {
@@ -487,9 +518,10 @@ function animate(now) {
       tz = rz;
     }
 
-    // Subtle hover motion
-    const hoverX = Math.sin(time * 1.4 + d.phase) * 1.5;
-    const hoverY = Math.cos(time * 1.1 + d.phase) * 1.5;
+    // Subtle hover motion (tighter during portrait formation for crisp detail)
+    const hoverAmp = currentStage === 'portrait' ? 0.35 : 1.4;
+    const hoverX = Math.sin(time * 1.4 + d.phase) * hoverAmp;
+    const hoverY = Math.cos(time * 1.1 + d.phase) * hoverAmp;
 
     d.vx = (d.vx + (tx + hoverX - d.x) * stiffness) * damping;
     d.vy = (d.vy + (ty + hoverY - d.y) * stiffness) * damping;
@@ -505,18 +537,18 @@ function animate(now) {
     const scale = fov / depth;
     const sx = cx + d.x * scale;
     const sy = cy + d.y * scale;
-    const r = Math.max(0.7, d.size * scale * (d.active ? 1.05 : 0.6));
+    const r = Math.max(0.55, d.size * scale * (d.active ? 1.0 : 0.55));
 
-    ctx.globalAlpha = d.active ? Math.min(1, 0.55 + scale * 0.45) : 0.22;
+    ctx.globalAlpha = d.active ? Math.min(0.85, 0.45 + scale * 0.4) : 0.18;
     ctx.fillStyle = d.color;
     ctx.beginPath();
-    ctx.arc(sx, sy, r * 2.1, 0, Math.PI * 2);
+    ctx.arc(sx, sy, r * 1.65, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.globalAlpha = d.active ? 0.95 : 0.35;
+    ctx.globalAlpha = d.active ? 0.95 : 0.3;
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(sx, sy, r * 0.72, 0, Math.PI * 2);
+    ctx.arc(sx, sy, r * 0.68, 0, Math.PI * 2);
     ctx.fill();
   }
 
