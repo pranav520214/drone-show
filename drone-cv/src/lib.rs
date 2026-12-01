@@ -59,10 +59,10 @@ fn gaussian_blur(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     dst
 }
 
-/// Drone-portrait CV pipeline in Rust/WASM:
-/// 1) Percentile contrast stretch + S-curve (keeps skin bright and eyes/brows/mouth dark)
-/// 2) Dark-line DoG subtraction (sharpens glasses, eyelashes, nostrils, lips as dark gaps)
-/// 3) Jarvis-Judice-Ninke (JJN) 12-neighbor error-diffusion halftone
+/// Clean hexagonal-grid drone portrait CV pipeline:
+/// 1) Uniform hex-grid fill for bright skin (no noisy dithering holes)
+/// 2) Dark-feature DoG subtraction keeps eyes, brows, nostrils, and lips as crisp dark gaps
+/// 3) Light-ridge DoG adds flowing hair/collar strands in dark regions
 #[no_mangle]
 pub extern "C" fn process_portrait(
     rgba_ptr: *const u8,
@@ -85,7 +85,6 @@ pub extern "C" fn process_portrait(
         None
     };
 
-    // 1. Luminance extraction
     let mut lum = vec![0.0f32; n];
     let mut fg_vals = Vec::with_capacity(n);
     for i in 0..n {
@@ -93,76 +92,47 @@ pub extern "C" fn process_portrait(
         let a = rgba[idx + 3] as f32 / 255.0;
         let y = (0.299 * rgba[idx] as f32 + 0.587 * rgba[idx + 1] as f32 + 0.114 * rgba[idx + 2] as f32) * a / 255.0;
         lum[i] = y;
-        if mask.map_or(true, |m| m[i] > 0.5) {
+        if mask.map_or(true, |m| m[i] > 0.55) {
             fg_vals.push(y);
         }
     }
 
-    // Percentile stretch (5%..95%) inside foreground
     fg_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let low = if fg_vals.is_empty() { 0.0 } else { fg_vals[fg_vals.len() * 5 / 100] };
-    let high = if fg_vals.is_empty() { 1.0 } else { fg_vals[fg_vals.len() * 95 / 100] };
-    let range = (high - low).max(0.15);
+    let low = if fg_vals.is_empty() { 0.0 } else { fg_vals[fg_vals.len() * 8 / 100] };
+    let high = if fg_vals.is_empty() { 1.0 } else { fg_vals[fg_vals.len() * 92 / 100] };
+    let range = (high - low).max(0.16);
 
-    // Smooth slightly (radius 1) + S-curve contrast so bright skin glows and dark eyes/mouth stay empty
     let g1 = gaussian_blur(&lum, w, h, 1);
-    let g2 = gaussian_blur(&lum, w, h, 2);
+    let g2 = gaussian_blur(&lum, w, h, 3);
 
-    let mut tone = vec![0.0f32; n];
-    for i in 0..n {
-        if mask.map_or(false, |m| m[i] < 0.5) {
-            tone[i] = 0.0;
-            continue;
-        }
-        let norm = ((g1[i] - low) / range).clamp(0.0, 1.0);
-        // S-curve contrast: boosts brights & midtones while pushing dark features cleanly toward 0
-        let s_curve = norm * norm * (3.0 - 2.0 * norm);
-
-        // Dark-feature DoG: where g2 > g1 (eyes, glasses rim, nostrils, lips), SUBTRACT to keep dark gaps crisp
-        let dark_detail = ((g2[i] - g1[i]) * 2.6).clamp(0.0, 0.45);
-        tone[i] = (s_curve * 0.92 + norm * 0.12 - dark_detail).clamp(0.0, 1.0);
-    }
-
-    // 2. Jarvis-Judice-Ninke (JJN) 12-neighbor error-diffusion halftone
-    let mut work = tone.clone();
-    let cutoff = (0.46 + (threshold - 75.0) / 320.0).clamp(0.2, 0.8);
+    // Clean cutoff controlled by UI slider (default 75 -> ~0.38)
+    let cutoff = (0.38 + (threshold - 75.0) / 300.0).clamp(0.18, 0.72);
     let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(max_points.min(n));
 
     for py in 0..h {
+        let hex_shift = if py % 2 == 1 { 0.5 } else { 0.0 };
         for px in 0..w {
             let idx = py * w + px;
-            if mask.map_or(false, |m| m[idx] < 0.5) {
+            // Strict foreground mask (> 0.58) avoids wall/background bleed around hair
+            if mask.map_or(false, |m| m[idx] < 0.58) {
                 continue;
             }
 
-            let old_val = work[idx];
-            let on = old_val > cutoff;
-            let new_val = if on { 1.0 } else { 0.0 };
-            let err = (old_val - new_val) * 0.85;
+            let norm = ((g1[idx] - low) / range).clamp(0.0, 1.0);
+            // Dark-feature cutout (eyes, brows, nostrils, lips): g2 > g1
+            let dark_cut = ((g2[idx] - g1[idx]) * 3.2).clamp(0.0, 0.55);
+            // Light-ridge strands (hair highlights, glasses frame): g1 > g2
+            let light_ridge = (g1[idx] - g2[idx]) > 0.022;
 
-            if px + 1 < w { work[idx + 1] += err * (7.0 / 48.0); }
-            if px + 2 < w { work[idx + 2] += err * (5.0 / 48.0); }
-            if py + 1 < h {
-                let r1 = idx + w;
-                if px >= 2 { work[r1 - 2] += err * (3.0 / 48.0); }
-                if px >= 1 { work[r1 - 1] += err * (5.0 / 48.0); }
-                work[r1] += err * (7.0 / 48.0);
-                if px + 1 < w { work[r1 + 1] += err * (5.0 / 48.0); }
-                if px + 2 < w { work[r1 + 2] += err * (3.0 / 48.0); }
-            }
-            if py + 2 < h {
-                let r2 = idx + 2 * w;
-                if px >= 2 { work[r2 - 2] += err * (1.0 / 48.0); }
-                if px >= 1 { work[r2 - 1] += err * (3.0 / 48.0); }
-                work[r2] += err * (5.0 / 48.0);
-                if px + 1 < w { work[r2 + 1] += err * (3.0 / 48.0); }
-                if px + 2 < w { work[r2 + 2] += err * (1.0 / 48.0); }
-            }
-
-            if on {
-                let nx = px as f32 / w as f32 - 0.5;
+            let score = norm - dark_cut;
+            if score > cutoff || light_ridge {
+                let nx = (px as f32 + hex_shift) / w as f32 - 0.5;
                 let ny = py as f32 / h as f32 - 0.5;
-                let alpha = (0.65 + tone[idx] * 0.35).clamp(0.65, 1.0);
+                let alpha = if score > cutoff {
+                    (0.7 + norm * 0.3).clamp(0.7, 1.0)
+                } else {
+                    0.78
+                };
                 pts.push((nx, ny, alpha));
             }
         }

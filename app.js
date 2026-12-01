@@ -61,7 +61,7 @@ async function getRustCv() {
   if (rustCvPromise) return rustCvPromise;
   rustCvPromise = (async () => {
     try {
-      const resp = await fetch('./drone_cv.wasm');
+      const resp = await fetch('./drone_cv.wasm?v=3');
       const bytes = await resp.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, {});
       return instance.exports;
@@ -313,10 +313,10 @@ async function buildPortraitAndCaptionTargets(img) {
     }
   }
 
-  // Second pass: sample framed subject on a 92-cell grid and run Rust/WASM CV pipeline
+  // Second pass: sample framed subject on a 76-cell hex grid (clean spacing like video)
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 92;
+  const sampleSize = 76;
   const aspect = sWidth / sHeight || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
@@ -411,24 +411,26 @@ function sampleTextTargets(text, centerY) {
 
   tCtx.fillStyle = '#000';
   tCtx.fillRect(0, 0, tCanvas.width, tCanvas.height);
-  tCtx.fillStyle = '#fff';
-  tCtx.font = '600 42px "Space Grotesk", Inter, sans-serif';
+  tCtx.strokeStyle = '#fff';
+  tCtx.lineWidth = 2.2;
+  tCtx.font = '500 42px "Space Grotesk", Inter, sans-serif';
   tCtx.textAlign = 'center';
   tCtx.textBaseline = 'middle';
-  tCtx.fillText(text, tCanvas.width / 2, tCanvas.height / 2);
+  tCtx.strokeText(text, tCanvas.width / 2, tCanvas.height / 2);
 
   const data = tCtx.getImageData(0, 0, tCanvas.width, tCanvas.height).data;
   const pts = [];
   const textScale = Math.min(0.95, width / 600);
 
-  for (let y = 0; y < tCanvas.height; y += 2) {
-    for (let x = 0; x < tCanvas.width; x += 2) {
+  for (let y = 0; y < tCanvas.height; y += 3) {
+    for (let x = 0; x < tCanvas.width; x += 3) {
       const idx = (y * tCanvas.width + x) * 4;
-      if (data[idx] > 145) {
+      if (data[idx] > 120) {
         pts.push({
           x: (x - tCanvas.width / 2) * textScale,
           y: (y - tCanvas.height / 2) * textScale + centerY,
           z: 0,
+          alpha: 0.92,
         });
       }
     }
