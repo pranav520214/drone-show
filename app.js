@@ -24,7 +24,7 @@ const demoBtn = document.getElementById('demoBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
-const DRONE_COUNT = 6500;
+const DRONE_COUNT = 7000;
 const THEMES = {
   warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
   cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
@@ -159,7 +159,8 @@ function initDrones() {
       ty: y,
       tz: z,
       phase: Math.random() * Math.PI * 2,
-      size: 0.72 + Math.random() * 0.32,
+      size: 0.64 + Math.random() * 0.26,
+      alpha: 1,
       color: palette[i % palette.length],
       active: true,
     };
@@ -243,10 +244,10 @@ async function buildPortraitAndCaptionTargets(img) {
   const threshold = Number(thresholdSlider.value);
   const caption = captionInput.value.trim().toUpperCase();
 
-  // Sample image on a structured grid for crisp, condensed drone placement
+  // Sample image on a high-res grid for smooth Floyd-Steinberg halftone
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 150;
+  const sampleSize = 165;
   const aspect = img.width / img.height || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
@@ -261,8 +262,7 @@ async function buildPortraitAndCaptionTargets(img) {
 
   const imgData = octx.getImageData(0, 0, sw, sh).data;
   const lumGrid = new Float32Array(sw * sh);
-  let minLum = 255;
-  let maxLum = 0;
+  const fgSamples = [];
 
   for (let i = 0; i < sw * sh; i++) {
     const idx = i * 4;
@@ -270,16 +270,21 @@ async function buildPortraitAndCaptionTargets(img) {
     const lum = (0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]) * a;
     lumGrid[i] = lum;
     if (!mask || mask[i] > 0.45) {
-      if (lum < minLum) minLum = lum;
-      if (lum > maxLum) maxLum = lum;
+      fgSamples.push(lum);
     }
   }
 
-  // Auto-stretch contrast inside the subject so facial tones have full dynamic range
-  const lumRange = Math.max(30, maxLum - minLum);
+  // Percentile stretch (5%..92%) so a bright shirt/scarf doesn't crush face skin tones
+  fgSamples.sort((a, b) => a - b);
+  const lowLum = fgSamples.length ? fgSamples[Math.floor(fgSamples.length * 0.05)] : 0;
+  const highLum = fgSamples.length ? fgSamples[Math.floor(fgSamples.length * 0.92)] : 255;
+  const lumRange = Math.max(35, highLum - lowLum);
+
   const normLumGrid = new Float32Array(sw * sh);
   for (let i = 0; i < sw * sh; i++) {
-    normLumGrid[i] = Math.max(0, Math.min(255, ((lumGrid[i] - minLum) / lumRange) * 255));
+    const stretched = Math.max(0, Math.min(1, (lumGrid[i] - lowLum) / lumRange));
+    // Gamma lift (< 1) brings out midtones in faces
+    normLumGrid[i] = Math.pow(stretched, 0.72) * 255;
   }
 
   // Sobel edge detection on normalized luminance for sharp eyes, sunglasses, mustache, hair
@@ -294,7 +299,7 @@ async function buildPortraitAndCaptionTargets(img) {
       const gy =
         -normLumGrid[i - sw - 1] - 2 * normLumGrid[i - sw] - normLumGrid[i - sw + 1] +
         normLumGrid[i + sw - 1] + 2 * normLumGrid[i + sw] + normLumGrid[i + sw + 1];
-      edgeGrid[i] = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.5);
+      edgeGrid[i] = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.48);
     }
   }
 
@@ -302,19 +307,25 @@ async function buildPortraitAndCaptionTargets(img) {
   const scaleX = targetSpan / Math.max(sw, sh);
   const offsetY = caption ? -height * 0.09 : -height * 0.04;
 
-  // Sample caption text below portrait first so we know its exact budget
   const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 40) : [];
   const maxPortrait = Math.max(500, DRONE_COUNT - textPoints.length);
 
-  // Ordered Bayer dithering + edge boost + silhouette rim
+  // Floyd-Steinberg error-diffusion dithering (organic, photographic halftone without grid artifacts)
+  const work = new Float32Array(sw * sh);
+  for (let i = 0; i < sw * sh; i++) {
+    const fg = mask ? mask[i] : 1;
+    work[i] = fg < 0.45 ? 0 : Math.min(255, normLumGrid[i] * 0.82 + edgeGrid[i] * 0.65);
+  }
+
+  const ditherCutoff = 115 + (threshold - 75) * 0.65;
   const candidates = [];
+
   for (let py = 0; py < sh; py++) {
     for (let px = 0; px < sw; px++) {
       const idx = py * sw + px;
       const fg = mask ? mask[idx] : 1;
       if (fg < 0.45) continue;
 
-      // Detect silhouette boundary so dark hair/shoulders still have a crisp outline
       let isRim = false;
       if (mask && px > 0 && px < sw - 1 && py > 0 && py < sh - 1) {
         if (
@@ -327,20 +338,29 @@ async function buildPortraitAndCaptionTargets(img) {
         }
       }
 
-      const lum = normLumGrid[idx];
-      const edge = edgeGrid[idx];
-      const combined = Math.min(255, lum * 0.78 + edge * 0.95);
+      const oldVal = work[idx];
+      const isEdge = edgeGrid[idx] > 78;
+      const on = isRim || isEdge || oldVal > ditherCutoff;
+      const newVal = on ? 255 : 0;
+      const err = (oldVal - newVal) * 0.85;
 
-      if (!isRim && combined < threshold) continue;
+      if (px + 1 < sw) work[idx + 1] += err * (7 / 16);
+      if (py + 1 < sh) {
+        if (px > 0) work[idx + sw - 1] += err * (3 / 16);
+        work[idx + sw] += err * (5 / 16);
+        if (px + 1 < sw) work[idx + sw + 1] += err * (1 / 16);
+      }
 
-      const norm = (combined - threshold) / (255 - threshold + 1);
-      const bayer = (BAYER_4X4[py % 4][px % 4] + 0.5) / 16;
-
-      if (isRim || norm > bayer * 0.9 || edge > 62) {
+      if (on) {
+        // Subtle sub-pixel jitter breaks rigid grid lines while keeping features sharp
+        const jx = (Math.random() - 0.5) * 0.35;
+        const jy = (Math.random() - 0.5) * 0.35;
+        const brightness = Math.max(0.42, Math.min(1, 0.4 + (normLumGrid[idx] / 255) * 0.55 + (isEdge ? 0.15 : 0)));
         candidates.push({
-          x: (px - sw / 2) * scaleX,
-          y: (py - sh / 2) * scaleX + offsetY,
+          x: (px - sw / 2 + jx) * scaleX,
+          y: (py - sh / 2 + jy) * scaleX + offsetY,
           z: 0,
+          alpha: isRim ? 0.72 : brightness,
         });
       }
     }
@@ -357,13 +377,14 @@ async function buildPortraitAndCaptionTargets(img) {
             x: (px - sw / 2) * scaleX,
             y: (py - sh / 2) * scaleX + offsetY,
             z: 0,
+            alpha: 0.8,
           });
         }
       }
     }
   }
 
-  // Stride-sample uniformly instead of randomizing to keep grid structure
+  // Stride-sample uniformly if over budget
   let finalPortrait = candidates;
   if (candidates.length > maxPortrait) {
     const stride = candidates.length / maxPortrait;
@@ -422,12 +443,14 @@ function assignTargets(targets, hideExcess = true) {
       d.tx = targets[i].x;
       d.ty = targets[i].y;
       d.tz = targets[i].z;
+      d.alpha = targets[i].alpha ?? 1;
       d.active = true;
     } else if (hideExcess) {
       // Send extra drones gently to outer sky as ambient stars
       d.tx = (Math.random() - 0.5) * width * 1.1;
       d.ty = -height * 0.45 + Math.random() * height * 0.25;
       d.tz = 260 + Math.random() * 200;
+      d.alpha = 0.25;
       d.active = false;
     }
   }
@@ -644,13 +667,14 @@ function animate(now) {
     const sy = cy + d.y * scale;
     const r = Math.max(0.55, d.size * scale * (d.active ? 1.0 : 0.55));
 
-    ctx.globalAlpha = d.active ? Math.min(0.85, 0.45 + scale * 0.4) : 0.18;
+    const b = d.alpha ?? 1;
+    ctx.globalAlpha = d.active ? Math.min(0.9, (0.4 + scale * 0.4) * b) : 0.18;
     ctx.fillStyle = d.color;
     ctx.beginPath();
     ctx.arc(sx, sy, r * 1.65, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.globalAlpha = d.active ? 0.95 : 0.3;
+    ctx.globalAlpha = d.active ? 0.95 * b : 0.3;
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
     ctx.arc(sx, sy, r * 0.68, 0, Math.PI * 2);
