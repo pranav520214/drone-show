@@ -24,7 +24,7 @@ const demoBtn = document.getElementById('demoBtn');
 const replayBtn = document.getElementById('replayBtn');
 const newPhotoBtn = document.getElementById('newPhotoBtn');
 
-const DRONE_COUNT = 3400;
+const DRONE_COUNT = 4200;
 const THEMES = {
   warm: ['#fff3e4', '#ffd8b0', '#f4b886', '#e89968'],
   cyber: ['#e0fbff', '#8be9fd', '#38bdf8', '#818cf8'],
@@ -45,12 +45,31 @@ let loadedImage = null;
 let cachedMask = null;
 let cachedMaskKey = '';
 let segmenterPromise = null;
+let rustCvPromise = null;
 let sphereTargets = [];
 let portraitTargets = [];
 let currentStage = 'idle'; // 'idle' | 'scatter' | 'sphere' | 'burst' | 'portrait'
 let sphereAngle = 0;
 let stageTimers = [];
 let lastFireworkTime = 0;
+
+async function getRustCv() {
+  if (rustCvPromise) return rustCvPromise;
+  rustCvPromise = (async () => {
+    try {
+      const resp = await fetch('./drone_cv.wasm');
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      return instance.exports;
+    } catch (err) {
+      console.warn('Rust WASM CV unavailable, using JS fallback:', err);
+      return null;
+    }
+  })();
+  return rustCvPromise;
+}
+
+getRustCv();
 
 async function getSegmenter() {
   if (segmenterPromise) return segmenterPromise;
@@ -159,7 +178,7 @@ function initDrones() {
       ty: y,
       tz: z,
       phase: Math.random() * Math.PI * 2,
-      size: 0.95 + Math.random() * 0.3,
+      size: 0.85 + Math.random() * 0.28,
       alpha: 1,
       color: palette[i % palette.length],
       active: true,
@@ -244,10 +263,10 @@ async function buildPortraitAndCaptionTargets(img) {
   const threshold = Number(thresholdSlider.value);
   const caption = captionInput.value.trim().toUpperCase();
 
-  // First pass: detect person mask to auto-frame head & shoulders (gives face 2.5x more detail)
+  // First pass: detect person bounding box with padding (keeps full-body & close-up poses intact)
   const preCanvas = document.createElement('canvas');
   const preCtx = preCanvas.getContext('2d');
-  const preSize = 100;
+  const preSize = 110;
   const imgAspect = img.width / img.height || 1;
   const pw = imgAspect >= 1 ? preSize : Math.round(preSize * imgAspect);
   const ph = imgAspect >= 1 ? Math.round(preSize / imgAspect) : preSize;
@@ -275,36 +294,25 @@ async function buildPortraitAndCaptionTargets(img) {
       }
     }
 
-    const fgH = maxY - minY;
-    // Measure head width near top 22% of foreground to center tightly on the head & shoulders
-    const headRowY = Math.min(ph - 1, Math.round(minY + fgH * 0.22));
-    let hMinX = pw, hMaxX = 0;
-    for (let x = 0; x < pw; x++) {
-      if (preMask[headRowY * pw + x] > 0.45) {
-        if (x < hMinX) hMinX = x;
-        if (x > hMaxX) hMaxX = x;
-      }
-    }
+    if (maxX > minX && maxY > minY) {
+      const padX = Math.max(2, (maxX - minX) * 0.06);
+      const padY = Math.max(2, (maxY - minY) * 0.05);
+      const left = Math.max(0, (minX - padX) / pw);
+      const top = Math.max(0, (minY - padY) / ph);
+      const right = Math.min(1, (maxX + padX) / pw);
+      const bottom = Math.min(1, (maxY + padY) / ph);
 
-    if (hMaxX > hMinX && fgH > ph * 0.35) {
-      const headW = (hMaxX - hMinX) / pw;
-      const headCenterX = ((hMinX + hMaxX) / 2) / pw;
-      const cropW = Math.min(1, Math.max(0.45, headW * 2.35));
-      const cropH = Math.min(1 - minY / ph, cropW * 1.12);
-      const topNorm = Math.max(0, minY / ph - 0.04);
-      const leftNorm = Math.max(0, Math.min(1 - cropW, headCenterX - cropW / 2));
-
-      sx = Math.round(leftNorm * img.width);
-      sy = Math.round(topNorm * img.height);
-      sWidth = Math.round(cropW * img.width);
-      sHeight = Math.round(cropH * img.height);
+      sx = Math.round(left * img.width);
+      sy = Math.round(top * img.height);
+      sWidth = Math.max(16, Math.round((right - left) * img.width));
+      sHeight = Math.max(16, Math.round((bottom - top) * img.height));
     }
   }
 
-  // Second pass: sample the framed portrait on a clean 100-cell grid
+  // Second pass: sample framed subject on a 118-cell grid and run Rust/WASM CV pipeline
   const off = document.createElement('canvas');
   const octx = off.getContext('2d');
-  const sampleSize = 100;
+  const sampleSize = 118;
   const aspect = sWidth / sHeight || 1;
   const sw = aspect >= 1 ? sampleSize : Math.round(sampleSize * aspect);
   const sh = aspect >= 1 ? Math.round(sampleSize / aspect) : sampleSize;
@@ -316,54 +324,7 @@ async function buildPortraitAndCaptionTargets(img) {
   octx.drawImage(img, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
 
   const mask = await computePersonMask(off);
-
   const imgData = octx.getImageData(0, 0, sw, sh).data;
-  const rawLum = new Float32Array(sw * sh);
-
-  for (let i = 0; i < sw * sh; i++) {
-    const idx = i * 4;
-    const a = imgData[idx + 3] / 255;
-    rawLum[i] = (0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]) * a;
-  }
-
-  // Gentle 3x3 Gaussian smooth removes skin/fabric noise so facial features read cleanly
-  const lumGrid = new Float32Array(sw * sh);
-  for (let y = 0; y < sh; y++) {
-    for (let x = 0; x < sw; x++) {
-      let sum = 0;
-      let wSum = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = x + dx;
-          const ny = y + dy;
-          if (nx < 0 || nx >= sw || ny < 0 || ny >= sh) continue;
-          const w = (dx === 0 && dy === 0) ? 4 : (dx === 0 || dy === 0) ? 2 : 1;
-          sum += rawLum[ny * sw + nx] * w;
-          wSum += w;
-        }
-      }
-      lumGrid[y * sw + x] = sum / wSum;
-    }
-  }
-
-  const fgSamples = [];
-  for (let i = 0; i < sw * sh; i++) {
-    if (!mask || mask[i] > 0.45) {
-      fgSamples.push(lumGrid[i]);
-    }
-  }
-
-  // Percentile contrast stretch (8%..92%) so face tones are bright & clear
-  fgSamples.sort((a, b) => a - b);
-  const lowLum = fgSamples.length ? fgSamples[Math.floor(fgSamples.length * 0.08)] : 0;
-  const highLum = fgSamples.length ? fgSamples[Math.floor(fgSamples.length * 0.92)] : 255;
-  const lumRange = Math.max(35, highLum - lowLum);
-
-  const normLumGrid = new Float32Array(sw * sh);
-  for (let i = 0; i < sw * sh; i++) {
-    const stretched = Math.max(0, Math.min(1, (lumGrid[i] - lowLum) / lumRange));
-    normLumGrid[i] = Math.pow(stretched, 0.76) * 255;
-  }
 
   const targetSpan = Math.min(width * 0.68, height * 0.56);
   const scaleX = targetSpan / Math.max(sw, sh);
@@ -372,73 +333,70 @@ async function buildPortraitAndCaptionTargets(img) {
   const textPoints = caption ? sampleTextTargets(caption, offsetY + (sh * scaleX) / 2 + 42) : [];
   const maxPortrait = Math.max(400, DRONE_COUNT - textPoints.length);
 
-  // Clean Floyd-Steinberg halftone on the 100-cell grid
-  const work = new Float32Array(sw * sh);
-  for (let i = 0; i < sw * sh; i++) {
-    const fg = mask ? mask[i] : 1;
-    work[i] = fg < 0.45 ? 0 : normLumGrid[i];
+  const rustCv = await getRustCv();
+  if (rustCv) {
+    const rgbaLen = sw * sh * 4;
+    const maskLen = sw * sh * 4;
+    const rgbaPtr = rustCv.alloc_bytes(rgbaLen);
+    const maskPtr = mask ? rustCv.alloc_bytes(maskLen) : 0;
+
+    new Uint8Array(rustCv.memory.buffer, rgbaPtr, rgbaLen).set(imgData);
+    if (mask && maskPtr) {
+      new Float32Array(rustCv.memory.buffer, maskPtr, sw * sh).set(mask);
+    }
+
+    const count = rustCv.process_portrait(
+      rgbaPtr,
+      maskPtr,
+      sw,
+      sh,
+      mask ? 1 : 0,
+      threshold,
+      maxPortrait
+    );
+
+    const outPtr = rustCv.get_output_ptr();
+    const outFloats = new Float32Array(rustCv.memory.buffer, outPtr, count * 3);
+    const spanW = sw * scaleX;
+    const spanH = sh * scaleX;
+    const portraitPts = new Array(count);
+
+    for (let i = 0; i < count; i++) {
+      portraitPts[i] = {
+        x: outFloats[i * 3] * spanW,
+        y: outFloats[i * 3 + 1] * spanH + offsetY,
+        z: 0,
+        alpha: outFloats[i * 3 + 2],
+      };
+    }
+
+    rustCv.free_bytes(rgbaPtr, rgbaLen);
+    if (maskPtr) rustCv.free_bytes(maskPtr, maskLen);
+
+    if (portraitPts.length >= 60) {
+      return [...portraitPts, ...textPoints];
+    }
   }
 
-  const ditherCutoff = 110 + (threshold - 75) * 0.7;
+  // JS fallback if WASM unavailable
   const candidates = [];
-
   for (let py = 0; py < sh; py++) {
     for (let px = 0; px < sw; px++) {
       const idx = py * sw + px;
-      const fg = mask ? mask[idx] : 1;
-      if (fg < 0.45) continue;
-
-      const oldVal = work[idx];
-      const on = oldVal > ditherCutoff;
-      const newVal = on ? 255 : 0;
-      const err = (oldVal - newVal) * 0.88;
-
-      if (px + 1 < sw) work[idx + 1] += err * (7 / 16);
-      if (py + 1 < sh) {
-        if (px > 0) work[idx + sw - 1] += err * (3 / 16);
-        work[idx + sw] += err * (5 / 16);
-        if (px + 1 < sw) work[idx + sw + 1] += err * (1 / 16);
-      }
-
-      if (on) {
+      if (mask && mask[idx] < 0.45) continue;
+      const p = idx * 4;
+      const lum = 0.299 * imgData[p] + 0.587 * imgData[p + 1] + 0.114 * imgData[p + 2];
+      if (lum > threshold) {
         candidates.push({
           x: (px - sw / 2) * scaleX,
           y: (py - sh / 2) * scaleX + offsetY,
           z: 0,
-          alpha: Math.max(0.7, Math.min(1, 0.65 + (normLumGrid[idx] / 255) * 0.35)),
+          alpha: 0.85,
         });
       }
     }
   }
-
-  // Fallback if image is very dark
-  if (candidates.length < 100) {
-    for (let py = 0; py < sh; py++) {
-      for (let px = 0; px < sw; px++) {
-        const idx = py * sw + px;
-        if (mask && mask[idx] < 0.45) continue;
-        if (normLumGrid[idx] > 20) {
-          candidates.push({
-            x: (px - sw / 2) * scaleX,
-            y: (py - sh / 2) * scaleX + offsetY,
-            z: 0,
-            alpha: 0.85,
-          });
-        }
-      }
-    }
-  }
-
-  let finalPortrait = candidates;
-  if (candidates.length > maxPortrait) {
-    const stride = candidates.length / maxPortrait;
-    finalPortrait = [];
-    for (let i = 0; i < maxPortrait; i++) {
-      finalPortrait.push(candidates[Math.floor(i * stride)]);
-    }
-  }
-
-  return [...finalPortrait, ...textPoints];
+  return [...candidates.slice(0, maxPortrait), ...textPoints];
 }
 
 function sampleTextTargets(text, centerY) {
