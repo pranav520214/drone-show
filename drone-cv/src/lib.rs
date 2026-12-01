@@ -105,30 +105,29 @@ pub extern "C" fn process_portrait(
     let g1 = gaussian_blur(&lum, w, h, 1);
     let g2 = gaussian_blur(&lum, w, h, 3);
 
-    // Clean cutoff controlled by UI slider (default 75 -> ~0.24 so shaded cheeks stay filled)
-    let cutoff = (0.24 + (threshold - 75.0) / 320.0).clamp(0.10, 0.65);
+    // Balanced cutoff (default 75 -> ~0.34) keeps skin filled while eyes/brows/mouth stay dark
+    let cutoff = (0.34 + (threshold - 75.0) / 320.0).clamp(0.14, 0.68);
     let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(max_points.min(n));
 
     for py in 0..h {
         let hex_shift = if py % 2 == 1 { 0.5 } else { 0.0 };
         for px in 0..w {
             let idx = py * w + px;
-            // Strict foreground mask (> 0.58) avoids wall/background bleed around hair
             if mask.map_or(false, |m| m[idx] < 0.58) {
                 continue;
             }
 
             let norm = ((g1[idx] - low) / range).clamp(0.0, 1.0);
-            // Delicate dark-feature cutout (eyes, brows, nostrils, smile)
-            let dark_cut = ((g2[idx] - g1[idx]) * 1.5).clamp(0.0, 0.28);
+            // Dark-feature cutout (eyes, brows, nostrils, smile)
+            let dark_cut = ((g2[idx] - g1[idx]) * 2.4).clamp(0.0, 0.42);
 
-            // Subtle Sobel contour inside foreground for hair strands, glasses rim, earrings
+            // Hair/earring contours only in dark regions (so it never fills in eyes/mouth)
             let mut is_contour = false;
-            if px > 0 && px + 1 < w && py > 0 && py + 1 < h {
+            if norm < 0.28 && px > 0 && px + 1 < w && py > 0 && py + 1 < h {
                 let gx = -g1[idx - w - 1] + g1[idx - w + 1] - 2.0 * g1[idx - 1] + 2.0 * g1[idx + 1] - g1[idx + w - 1] + g1[idx + w + 1];
                 let gy = -g1[idx - w - 1] - 2.0 * g1[idx - w] - g1[idx - w + 1] + g1[idx + w - 1] + 2.0 * g1[idx + w] + g1[idx + w + 1];
                 let sobel = (gx * gx + gy * gy).sqrt();
-                if sobel > 0.22 && (g1[idx] - g2[idx]) > -0.015 {
+                if sobel > 0.24 && (g1[idx] - g2[idx]) > -0.01 {
                     is_contour = true;
                 }
             }
